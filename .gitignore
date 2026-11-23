@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Generated results (README assets get copied to docs/ when we write it)
+outputs/*
+!outputs/.gitkeep
+
+# Raw phone videos are large; commit labels/calibration, not footage
+data/videos/*
+!data/videos/.gitkeep
