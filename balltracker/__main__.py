@@ -3,6 +3,11 @@
 Subcommands (like `git commit`, `git push`) keep each tool's options separate:
     track      run the full pipeline on a video file or the webcam
     synth      generate and plot a fake throw (no footage needed)
+    kalman     run the Kalman filter on a fake throw and plot the result
+    aim        compare chase vs predict aiming (fake throw or real video)
+    gimbal     show the gimbal's delay and slew limit on a fake throw
+    detect     run only the ball detector on a video, save an annotated copy
+    hsv        interactive HSV range tuner
     calibrate  click the yardstick ends to get metres-per-pixel
     label      click-to-label ground truth frames
 """
@@ -16,7 +21,26 @@ from dataclasses import replace
 from .config import Config, default_config
 
 
+def add_hsv_flags(p: argparse.ArgumentParser) -> None:
+    # Add the four optional HSV-range flags (each takes three integers H S V).
+    #
+    # Parameters:
+    #     p: the (sub)parser to add the flags to.
+    # Input: an argparse parser.
+    # Output: nothing; the parser is modified in place.
+    for flag in ("hsv-lower", "hsv-upper", "hsv-lower2", "hsv-upper2"):
+        p.add_argument(f"--{flag}", type=int, nargs=3, metavar=("H", "S", "V"),
+                       help="override the ball's HSV range (H 0-179, S/V 0-255)")
+    p.add_argument("--red", action="store_true",
+                   help="preset: dark red ball (both red hue ranges); explicit --hsv-* flags still win")
+
+
 def build_parser() -> argparse.ArgumentParser:
+    # Build the CLI parser with its subcommands (track, synth, calibrate, label).
+    #
+    # Parameters: none.
+    # Input: nothing.
+    # Output: a configured argparse.ArgumentParser.
     parser = argparse.ArgumentParser(prog="balltracker", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -35,6 +59,56 @@ def build_parser() -> argparse.ArgumentParser:
     synth = sub.add_parser("synth", help="generate and plot a fake throw")
     synth.add_argument("--seed", type=int, help="random seed")
     synth.add_argument("--render", metavar="VIDEO", help="also render frames to this video file")
+    synth.add_argument("--no-show", action="store_true", help="save the plot without opening a window")
+    synth.add_argument("--out", default="outputs", help="output folder")
+
+    kal = sub.add_parser("kalman", help="run the Kalman filter on a fake throw and plot it")
+    kal.add_argument("--seed", type=int, help="random seed")
+    kal.add_argument("--meas-sigma", type=float, help="filter's assumed detection noise (m)")
+    kal.add_argument("--jerk-sigma", type=float, help="filter's process noise (m/s^3)")
+    kal.add_argument("--no-show", action="store_true", help="save the plot without opening a window")
+    kal.add_argument("--out", default="outputs", help="output folder")
+
+    gim = sub.add_parser("gimbal", help="gimbal chasing the ball: fake throw (default) or a real VIDEO")
+    gim.add_argument("video", nargs="?", help="a real video; omit to use a fake throw")
+    gim.add_argument("--px-per-m", type=float, help="scale for a real video (default: fallback, uncalibrated)")
+    gim.add_argument("--seed", type=int, help="random seed")
+    gim.add_argument("--delay-ms", type=float, help="gimbal command delay")
+    gim.add_argument("--slew-dps", type=float, help="gimbal max turn speed (deg/s)")
+    gim.add_argument("--render", metavar="VIDEO", help="also save a video of the gimbal chasing the ball")
+    gim.add_argument("--playback-fps", type=float,
+                     help="playback speed of the output video (default 30 for a fake throw, 10 for real video)")
+    gim.add_argument("--fps", type=float, help="override a real video's fps")
+    gim.add_argument("--no-show", action="store_true", help="save the plot without opening a window")
+    gim.add_argument("--out", default="outputs", help="output folder")
+    gim.add_argument("--no-fallback", action="store_true", help="colour only, no background subtraction")
+    add_hsv_flags(gim)
+
+    aim = sub.add_parser("aim", help="compare chase vs predict aiming: fake throw (default) or a real VIDEO")
+    aim.add_argument("video", nargs="?", help="a real video; omit to use a fake throw")
+    aim.add_argument("--px-per-m", type=float, help="scale for a real video (default: fallback, uncalibrated)")
+    aim.add_argument("--seed", type=int, help="random seed (fake throw)")
+    aim.add_argument("--fps", type=float, help="override a real video's fps")
+    aim.add_argument("--delay-ms", type=float, help="gimbal command delay")
+    aim.add_argument("--slew-dps", type=float, help="gimbal max turn speed (deg/s)")
+    aim.add_argument("--lookahead-ms", type=float, help="predict-mode lead time (default: the gimbal delay)")
+    aim.add_argument("--render", metavar="VIDEO", help="save a video showing both crosshairs")
+    aim.add_argument("--playback-fps", type=float,
+                     help="playback speed of --render (default 30 for a fake throw, 10 for real video)")
+    aim.add_argument("--no-fallback", action="store_true", help="colour only, no background subtraction")
+    aim.add_argument("--no-show", action="store_true", help="save the plot without opening a window")
+    aim.add_argument("--out", default="outputs", help="output folder")
+    add_hsv_flags(aim)
+
+    detect = sub.add_parser("detect", help="run only the ball detector on a video")
+    detect.add_argument("video")
+    detect.add_argument("--out", default="outputs", help="output folder")
+    detect.add_argument("--no-fallback", action="store_true", help="colour only, no background subtraction")
+    add_hsv_flags(detect)
+
+    hsv = sub.add_parser("hsv", help="interactive HSV range tuner")
+    hsv.add_argument("video")
+    add_hsv_flags(hsv)
 
     cal = sub.add_parser("calibrate", help="click the yardstick ends")
     cal.add_argument("video")
@@ -47,10 +121,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def apply_overrides(cfg: Config, args: argparse.Namespace) -> Config:
-    """Command-line flags win over config.py defaults.
-
-    `dataclasses.replace` returns a modified *copy*, so the defaults are never
-    mutated, which is safer than assigning attributes in place."""
+    # Command-line flags win over config.py defaults.
+    #
+    # `dataclasses.replace` returns a modified *copy*, so the defaults are never
+    # mutated, which is safer than assigning attributes in place.
+    #
+    # Parameters:
+    #     cfg:  the base Config (normally default_config()) to copy and modify.
+    #     args: parsed command-line flags. Flags that weren't given are None
+    #           and are ignored.
+    # Input: the default config plus the user's command-line flags.
+    # Output: a new Config with the flags applied (the original is unchanged).
     if getattr(args, "fps", None) is not None:
         cfg = replace(cfg, video=replace(cfg.video, fps_override=args.fps))
     if getattr(args, "delay_ms", None) is not None:
@@ -61,15 +142,563 @@ def apply_overrides(cfg: Config, args: argparse.Namespace) -> Config:
         cfg = replace(cfg, aiming=replace(cfg.aiming, lookahead_ms=args.lookahead_ms))
     if getattr(args, "seed", None) is not None:
         cfg = replace(cfg, synthetic=replace(cfg.synthetic, seed=args.seed))
+    if getattr(args, "red", False):
+        cfg = replace(cfg, detection=replace(cfg.detection, hsv_lower=(0, 100, 40), hsv_upper=(8, 255, 255),
+                                             hsv_lower2=(170, 100, 40), hsv_upper2=(179, 255, 255)))
+    for name in ("hsv_lower", "hsv_upper", "hsv_lower2", "hsv_upper2"):
+        value = getattr(args, name, None)
+        if value is not None:
+            cfg = replace(cfg, detection=replace(cfg.detection, **{name: tuple(value)}))
+    if getattr(args, "meas_sigma", None) is not None:
+        cfg = replace(cfg, kalman=replace(cfg.kalman, meas_sigma_m=args.meas_sigma))
+    if getattr(args, "jerk_sigma", None) is not None:
+        cfg = replace(cfg, kalman=replace(cfg.kalman, process_jerk_sigma=args.jerk_sigma))
+    if getattr(args, "no_fallback", False):
+        cfg = replace(cfg, detection=replace(cfg.detection, use_bg_subtraction_fallback=False))
     return cfg
 
 
+def run_kalman(cfg: Config, args: argparse.Namespace) -> int:
+    # Run the `kalman` command: filter a synthetic throw, print accuracy numbers
+    # and save a four-panel chart.
+    #
+    # Parameters:
+    #     cfg:  full Config; cfg.synthetic and cfg.kalman are used.
+    #     args: parsed flags: args.out (output folder), args.no_show.
+    # Input: the config and the `kalman` command's flags.
+    # Output: exit code as an int (0 = success). Writes outputs/kalman_throw.png.
+    from pathlib import Path
+
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    from .kalman import filter_throw
+    from .plots import plot_kalman
+    from .synthetic import generate_throw
+
+    throw = generate_throw(cfg.synthetic)
+    res = filter_throw(throw, cfg.kalman)
+    warm = np.arange(throw.n_frames) >= throw.n_frames // 5       # skip start-up
+    raw_cm = np.linalg.norm(throw.meas - throw.true_pos, axis=1)[throw.detected] * 100
+    filt_cm = np.linalg.norm(res["pos"] - throw.true_pos, axis=1)[warm] * 100
+    vel_err = np.linalg.norm(res["vel"] - throw.true_vel, axis=1)[warm]
+    print(f"Filter noise settings: detection sigma = {cfg.kalman.meas_sigma_m * 100:.1f} cm "
+          f"(true {cfg.synthetic.noise_sigma_m * 100:.1f} cm), jerk sigma = {cfg.kalman.process_jerk_sigma:g}")
+    print(f"Position error: raw {raw_cm.mean():.2f} cm -> filtered {np.nanmean(filt_cm):.2f} cm")
+    print(f"Velocity error: median {np.nanmedian(vel_err):.2f} m/s")
+    print(f"Estimated gravity (2nd half): {np.nanmedian(res['acc'][throw.n_frames // 2:, 1]):.2f} m/s^2 "
+          f"(true -{cfg.synthetic.gravity_mps2})")
+    print(f"Track active in {res['active'].sum()} of {throw.n_frames} frames")
+
+    png = Path(args.out) / "kalman_throw.png"
+    fig = plot_kalman(throw, res, cfg.synthetic.gravity_mps2, png)
+    print(f"Plot saved: {png}")
+    if args.no_show:
+        plt.close(fig)
+    else:
+        plt.show()
+    return 0
+
+
+def run_gimbal_video(cfg: Config, args: argparse.Namespace) -> int:
+    # Run the whole chain on a REAL video, one frame at a time:
+    #   detect ball -> pixels to metres -> Kalman filter -> aim angle -> simulated gimbal -> overlay.
+    # The gimbal "chases": it aims at the Kalman-filtered ball position.
+    #
+    # There is no ground truth for a real clip, so "error" here is the angle
+    # between the gimbal and the DETECTED ball (only on frames where one was found).
+    #
+    # Parameters:
+    #     cfg:  full Config (detection, kalman, gimbal, video, calibration sections).
+    #     args: parsed flags: args.video, args.out, args.px_per_m, args.playback_fps.
+    # Input: the config and the `gimbal` command's flags.
+    # Output: exit code as an int (0 = success, 1 = video couldn't be opened).
+    #         Writes outputs/gimbal_<name>.mp4 as a side effect.
+    from pathlib import Path
+
+    import cv2
+    import numpy as np
+
+    from .calibration import PixelScale
+    from .detector import BallDetector
+    from .gimbal import CameraModel, SimulatedGimbal, angle_distance_deg
+    from .kalman import KalmanFilter
+    from .overlay import draw_gimbal_view
+
+    cap = cv2.VideoCapture(args.video)
+    if not cap.isOpened():
+        print(f"Could not open {args.video}")
+        return 1
+    fps = cfg.video.fps_override or cap.get(cv2.CAP_PROP_FPS)
+    w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    if fps in cfg.video.suspicious_fps:
+        print(f"Warning: file says {fps:g} fps. If this was slow-mo, pass --fps 240 (or 120).")
+    px_per_m = args.px_per_m or cfg.calibration.fallback_px_per_m
+    if not args.px_per_m:
+        print(f"Warning: no calibration, assuming {px_per_m:g} px/m. Angles are fine, but "
+              f"metres, speeds and the filter's noise settings are only approximate.")
+
+    scale = PixelScale(px_per_m, h)
+    cam = CameraModel.from_config(cfg.gimbal, w, h)
+    detector = BallDetector(cfg.detection)
+    kf = KalmanFilter(cfg.kalman)
+    gimbal = None
+    dt = 1.0 / fps
+
+    out_path = Path(args.out) / f"gimbal_{Path(args.video).stem}.mp4"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"),
+                             args.playback_fps or min(fps, 10.0), (w, h))
+
+    trail, errors, n_frames, n_det, n_hit = [], [], 0, 0, 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        t = n_frames * dt
+        det = detector.detect(frame)
+        z = scale.to_world(np.array([det.u, det.v])) if det else None
+        active = kf.step(dt, z)
+        n_det += det is not None
+
+        if active:
+            target = cam.pixel_to_angles(*scale.to_pixels(kf.position))
+            if gimbal is None:
+                gimbal = SimulatedGimbal(cfg.gimbal, initial=target)
+                gimbal.update(t)
+            gimbal.command(*target, t)
+            gimbal.update(t)
+
+        if gimbal is None:
+            writer.write(frame)
+        else:
+            aim = cam.angles_to_pixel(*gimbal.angles)
+            trail = (trail + [aim])[-40:]
+            if det is not None:
+                ball_px, label = (det.u, det.v), "chase"
+                err = angle_distance_deg(cam.pixel_to_angles(det.u, det.v), gimbal.angles)
+                hit = err <= cam.angular_radius_deg(det.radius_px)
+                errors.append(err)
+                n_hit += hit
+            else:
+                ball_px, label, hit = tuple(scale.to_pixels(kf.position)), "chase (ball not detected)", False
+                err = angle_distance_deg(cam.pixel_to_angles(*ball_px), gimbal.angles)
+            writer.write(draw_gimbal_view(frame, aim, ball_px, err, hit, trail, label))
+        n_frames += 1
+    cap.release()
+    writer.release()
+
+    print(f"Frames: {n_frames} at {fps:g} fps, ball detected in {n_det}")
+    if errors:
+        e = np.array(errors)
+        print(f"Gimbal vs detected ball: mean error {e.mean():.1f} deg, worst {e.max():.1f} deg, "
+              f"on target in {n_hit} of {len(e)} frames")
+    print(f"Gimbal: {cfg.gimbal.delay_ms:g} ms delay, {cfg.gimbal.max_slew_dps:g} deg/s limit")
+    print(f"Video saved: {out_path}")
+    return 0
+
+
+def _aim_source(cfg: Config, args: argparse.Namespace):
+    # Where the `aim` command gets its frames from: a fake throw or a real video.
+    #
+    # Parameters:
+    #     cfg:  full Config.
+    #     args: parsed flags (args.video, args.px_per_m ...).
+    # Input: the config and the command's flags.
+    # Output: (w, h, fps, scale, frames, cleanup) or None if the video can't be opened.
+    #         `frames` yields (frame, z, ball_px, ball_radius_px) per frame:
+    #         z = detected position in metres or None; ball_px = the ball's
+    #         position in pixels used as "truth" (the exact position for a fake
+    #         throw, the detection for a real video, None if unknown).
+    #         `cleanup` is called when done.
+    import cv2
+    import numpy as np
+
+    from .calibration import PixelScale
+
+    if not args.video:
+        from .synthetic import generate_throw, render_frames
+
+        throw = generate_throw(cfg.synthetic)
+        truth = throw.scale.to_pixels(throw.true_pos)
+        r_px = throw.scale.m_to_px(throw.ball_radius_m)
+
+        def synthetic_frames():
+            for frame, (_, _, z), p in zip(render_frames(throw, cfg.synthetic), throw.measurements(), truth):
+                yield frame, z, (float(p[0]), float(p[1])), r_px
+
+        w, h = throw.frame_size_px
+        return w, h, throw.fps, throw.scale, synthetic_frames(), lambda: None
+
+    from .detector import BallDetector
+
+    cap = cv2.VideoCapture(args.video)
+    if not cap.isOpened():
+        print(f"Could not open {args.video}")
+        return None
+    fps = cfg.video.fps_override or cap.get(cv2.CAP_PROP_FPS)
+    w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    if fps in cfg.video.suspicious_fps:
+        print(f"Warning: file says {fps:g} fps. If this was slow-mo, pass --fps 240 (or 120).")
+    px_per_m = args.px_per_m or cfg.calibration.fallback_px_per_m
+    if not args.px_per_m:
+        print(f"Warning: no calibration, assuming {px_per_m:g} px/m (angles are fine; metres are approximate).")
+    scale = PixelScale(px_per_m, h)
+    detector = BallDetector(cfg.detection)
+
+    def video_frames():
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                return
+            det = detector.detect(frame)
+            z = scale.to_world(np.array([det.u, det.v])) if det else None
+            yield frame, z, ((det.u, det.v) if det else None), (det.radius_px if det else 0.0)
+
+    return w, h, fps, scale, video_frames(), cap.release
+
+
+def run_aim(cfg: Config, args: argparse.Namespace) -> int:
+    # Run the `aim` command: the SAME detections drive a "chase" gimbal and a
+    # "predict" gimbal; print how close each stays to the ball, draw a chart,
+    # and optionally render a video with both crosshairs.
+    #
+    # Parameters:
+    #     cfg:  full Config.
+    #     args: parsed flags.
+    # Input: the config and the `aim` command's flags.
+    # Output: exit code as an int (0 = success, 1 = video couldn't be opened).
+    #         Writes outputs/aim_<name>.png (and the video if --render).
+    from pathlib import Path
+
+    import cv2
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    from .aiming import MODES, DualAimer
+    from .gimbal import CameraModel, angle_distance_deg
+    from .metrics import FrameTimer, aim_stats, error_stats, horizon_frames, prediction_error_cm
+    from .overlay import draw_aim_view
+    from .plots import plot_aim
+
+    src = _aim_source(cfg, args)
+    if src is None:
+        return 1
+    w, h, fps, scale, frames, cleanup = src
+    cam = CameraModel.from_config(cfg.gimbal, w, h)
+    aimer = DualAimer(cfg.kalman, cfg.gimbal, cfg.aiming, cam, scale)
+    dt = 1.0 / fps
+
+    writer = None
+    if args.render:
+        Path(args.render).parent.mkdir(parents=True, exist_ok=True)
+        writer = cv2.VideoWriter(args.render, cv2.VideoWriter_fourcc(*"mp4v"),
+                                 args.playback_fps or (30.0 if not args.video else min(fps, 10.0)), (w, h))
+
+    rows = {k: [] for k in ("t", "ball", "chase", "predict", "err_chase", "err_predict")}
+    pred_kf, pred_hold, truth_m, radii = [], [], [], []
+    horizon_s = cfg.metrics.prediction_horizon_ms / 1000.0
+    trails = {m: [] for m in MODES}
+    timer = FrameTimer()
+    nan2 = (np.nan, np.nan)
+    frame_iter = iter(frames)
+    for i in range(10 ** 9):
+        # Real video: decoding + detection happen inside next(), so they are timed.
+        # Fake throw: next() only renders a picture and detection is simulated, so
+        # only the filter + aiming are timed.
+        if args.video:
+            timer.start()
+        item = next(frame_iter, None)
+        if item is None:
+            break
+        frame, z, ball_px, ball_r_px = item
+        t = i * dt
+        if not args.video:
+            timer.start()
+        angles = aimer.step(t, dt, z)
+        timer.stop()
+
+        ball = cam.pixel_to_angles(*ball_px) if ball_px else None
+        rows["t"].append(t)
+        rows["ball"].append(ball or nan2)
+        truth_m.append(scale.to_world(np.array(ball_px)) if ball_px else nan2)
+        pred_kf.append(aimer.kf.predict_ahead(horizon_s) if angles else nan2)
+        pred_hold.append(aimer.kf.position if angles else nan2)
+        radii.append(cam.angular_radius_deg(ball_r_px) if ball_px else np.nan)
+        for m in MODES:
+            rows[m].append(angles[m] if angles else nan2)
+        errs, hits = {m: None for m in MODES}, {m: False for m in MODES}
+        for m in MODES:
+            if angles and ball:
+                errs[m] = angle_distance_deg(ball, angles[m])
+                hits[m] = errs[m] <= radii[-1]
+            rows[f"err_{m}"].append(errs[m] if errs[m] is not None else np.nan)
+        if writer:
+            if angles:
+                aims = {m: cam.angles_to_pixel(*angles[m]) for m in MODES}
+                for m in MODES:
+                    trails[m] = (trails[m] + [aims[m]])[-40:]
+                frame = draw_aim_view(frame, aims, ball_px, errs, hits, trails)
+            writer.write(frame)
+    cleanup()
+    if writer:
+        writer.release()
+        print(f"Video saved: {args.render}")
+
+    log = {k: np.array(v, dtype=float) for k, v in rows.items()}
+    radius = np.array(radii)
+    r_deg = float(np.nanmean(radius)) if not np.all(np.isnan(radius)) else 0.0
+    print(f"Gimbal: {cfg.gimbal.delay_ms:g} ms delay, {cfg.gimbal.max_slew_dps:g} deg/s limit;"
+          f" predict looks {aimer.lead_s * 1000:g} ms ahead; ball radius {r_deg:.2f} deg")
+
+    print("\nAiming (angle between gimbal and ball; on target = within the ball's radius)")
+    for m in MODES:
+        st = aim_stats(log[f"err_{m}"], radius)
+        print(f"  {m:<8} hit rate {st.hit_rate:4.0%} of {st.n} frames | error mean {st.mean_deg:5.2f}, "
+              f"median {st.median_deg:5.2f}, worst {st.worst_deg:5.2f} deg")
+
+    k = horizon_frames(horizon_s, fps)
+    kf_err = error_stats(prediction_error_cm(np.array(pred_kf), np.array(truth_m), k))
+    hold_err = error_stats(prediction_error_cm(np.array(pred_hold), np.array(truth_m), k))
+    print(f"\nForecast {k} frames (~{k * dt * 1000:.0f} ms) ahead, error in cm"
+          f"{' (at the assumed 400 px/m)' if args.video and not args.px_per_m else ''}")
+    print(f"  Kalman   median {kf_err.median:6.2f}, mean {kf_err.mean:6.2f}, 95% under {kf_err.p95:6.2f}  ({kf_err.n} forecasts)")
+    print(f"  hold     median {hold_err.median:6.2f}, mean {hold_err.mean:6.2f}, 95% under {hold_err.p95:6.2f}  (ball assumed to stay put)")
+
+    what = "read + detect + filter + aim" if args.video else "filter + aim only (detection is simulated)"
+    print(f"\nSpeed: {timer.mean_ms:.2f} ms/frame -> {timer.fps:,.0f} fps ({what}); video is {fps:g} fps"
+          f" -> {'real-time capable' if timer.fps >= fps else 'TOO SLOW for real time'}")
+
+    name = Path(args.video).stem if args.video else "synthetic"
+    png = Path(args.out) / f"aim_{name}.png"
+    fig = plot_aim(log, r_deg, cfg.gimbal.delay_ms, aimer.lead_s * 1000, png)
+    print(f"Plot saved: {png}")
+    if args.no_show:
+        plt.close(fig)
+    else:
+        plt.show()
+    return 0
+
+
+def run_gimbal(cfg: Config, args: argparse.Namespace) -> int:
+    # Run the `gimbal` command: (1) command one big turn and plot the response,
+    # (2) make the gimbal CHASE a Kalman-filtered synthetic throw (aim at where
+    # the ball is now) and plot how far it lags behind.
+    #
+    # Parameters:
+    #     cfg:  full Config; cfg.synthetic, cfg.kalman and cfg.gimbal are used.
+    #     args: parsed flags: args.out (output folder), args.no_show.
+    # Input: the config and the `gimbal` command's flags.
+    # Output: exit code as an int (0 = success). Writes outputs/gimbal_demo.png.
+    from pathlib import Path
+
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    from .gimbal import CameraModel, SimulatedGimbal, angle_distance_deg
+    from .kalman import filter_throw
+    from .plots import plot_gimbal
+    from .synthetic import generate_throw
+
+    if args.video:
+        return run_gimbal_video(cfg, args)
+
+    g_cfg = cfg.gimbal
+    dt = 1 / cfg.synthetic.fps
+
+    # 1) step response: at t = 0.05 s command a 30 degree pan.
+    g = SimulatedGimbal(g_cfg)
+    step = []
+    for i in range(int(0.6 / dt)):
+        t = i * dt
+        if i == int(0.05 / dt):
+            g.command(30.0, 0.0, t)
+        step.append((t, *g.update(t)))
+    step = np.array(step)
+
+    # 2) chase: aim at the filtered ball position every frame.
+    throw = generate_throw(cfg.synthetic)
+    res = filter_throw(throw, cfg.kalman)
+    cam = CameraModel.from_config(g_cfg, *throw.frame_size_px)
+    n = throw.n_frames
+    truth_px = throw.scale.to_pixels(throw.true_pos)
+    ball = np.array([cam.pixel_to_angles(*p) for p in truth_px])
+    est_px = throw.scale.to_pixels(res["pos"])
+    first = int(np.argmax(res["active"]))
+    gim = SimulatedGimbal(g_cfg, initial=tuple(ball[first]))
+    gim_angles = np.full((n, 2), np.nan)
+    for i in range(first, n):
+        t = float(throw.t[i])
+        if res["active"][i]:
+            gim.command(*cam.pixel_to_angles(*est_px[i]), t)
+        gim_angles[i] = gim.update(t)
+    chase = {"t": throw.t, "ball_pan": ball[:, 0], "ball_tilt": ball[:, 1],
+             "gim_pan": gim_angles[:, 0], "gim_tilt": gim_angles[:, 1]}
+
+    err = np.array([angle_distance_deg(tuple(ball[i]), tuple(gim_angles[i])) for i in range(first, n)])
+    ball_r_deg = cam.angular_radius_deg(throw.scale.m_to_px(throw.ball_radius_m))
+    print(f"Camera: {cam.width_px}x{cam.height_px}, {cam.hfov_deg:g}° x {cam.vfov_deg:.1f}° field of view, "
+          f"focal length {cam.focal_px:.0f} px")
+    print(f"Gimbal: {g_cfg.delay_ms:g} ms delay, {g_cfg.max_slew_dps:g}°/s limit")
+    print(f"Chasing the ball: mean angular error {err.mean():.2f}°, worst {err.max():.2f}° "
+          f"(the ball itself spans {ball_r_deg:.2f}° in radius)")
+    print(f"-> chasing almost never points AT the ball; predicting ahead (stage 5) fixes that.")
+
+    if args.render:
+        import cv2
+
+        from .overlay import draw_gimbal_view
+        from .synthetic import render_frames
+
+        Path(args.render).parent.mkdir(parents=True, exist_ok=True)
+        w, h = throw.frame_size_px
+        writer = cv2.VideoWriter(args.render, cv2.VideoWriter_fourcc(*"mp4v"), args.playback_fps or 30.0, (w, h))
+        trail = []
+        for i, frame in enumerate(render_frames(throw, cfg.synthetic)):
+            if np.isnan(gim_angles[i, 0]):
+                writer.write(frame)
+                continue
+            aim = cam.angles_to_pixel(*gim_angles[i])
+            trail = (trail + [aim])[-40:]
+            err_i = angle_distance_deg(tuple(ball[i]), tuple(gim_angles[i]))
+            writer.write(draw_gimbal_view(frame, aim, tuple(truth_px[i]), err_i, err_i <= ball_r_deg,
+                                          trail, "chase"))
+        writer.release()
+        print(f"Video saved: {args.render}")
+
+    png = Path(args.out) / "gimbal_demo.png"
+    fig = plot_gimbal(step, 0.05, chase, g_cfg.delay_ms, g_cfg.max_slew_dps, png)
+    print(f"Plot saved: {png}")
+    if args.no_show:
+        plt.close(fig)
+    else:
+        plt.show()
+    return 0
+
+
+def run_detect(cfg: Config, args: argparse.Namespace) -> int:
+    # Run the `detect` command: detect the ball in every frame of a video, save
+    # an annotated copy, and print how often it was found.
+    #
+    # Parameters:
+    #     cfg:  full Config; cfg.detection and cfg.video are used.
+    #     args: parsed flags: args.video (input path), args.out (output folder).
+    # Input: the config and the `detect` command's flags.
+    # Output: exit code as an int (0 = success, 1 = video couldn't be opened).
+    #         Writes outputs/detect_<name>.mp4 as a side effect.
+    from pathlib import Path
+
+    import cv2
+    import numpy as np
+
+    from .detector import BallDetector, draw_detection
+
+    cap = cv2.VideoCapture(args.video)
+    if not cap.isOpened():
+        print(f"Could not open {args.video}")
+        return 1
+    fps = cfg.video.fps_override or cap.get(cv2.CAP_PROP_FPS)
+    if fps in cfg.video.suspicious_fps:
+        print(f"Warning: file says {fps:g} fps. If this was slow-mo, pass --fps 240 (or 120).")
+    w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    out_path = Path(args.out) / f"detect_{Path(args.video).stem}.mp4"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+
+    detector = BallDetector(cfg.detection)
+    dets = []
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        det = detector.detect(frame)
+        dets.append(det)
+        writer.write(draw_detection(frame, det))
+    cap.release()
+    writer.release()
+
+    found = [d for d in dets if d is not None]
+    by_bg = sum(d.method == "background" for d in found)
+    print(f"Frames: {len(dets)}, ball found in {len(found)} ({len(found) / max(len(dets), 1):.0%}); "
+          f"{by_bg} via background fallback")
+    if found:
+        print(f"Median radius: {np.median([d.radius_px for d in found]):.1f} px")
+    print(f"Annotated video: {out_path}")
+    return 0
+
+
+def run_synth(cfg: Config, args: argparse.Namespace) -> int:
+    # Run the `synth` command: generate a fake throw, print stats, save/show a plot.
+    #
+    # Parameters:
+    #     cfg:  full Config; only cfg.synthetic is used here.
+    #     args: parsed flags: args.out (output folder), args.render (video path
+    #           or None), args.no_show (save the plot without opening a window).
+    # Input: the config and the `synth` command's flags.
+    # Output: exit code as an int (0 = success). Also prints stats and writes
+    #         a PNG (and optionally a video) as side effects.
+    # Imported here, not at the top: `--help` stays instant and commands
+    # only load the libraries they need (matplotlib is slow to import).
+    from pathlib import Path
+
+    import matplotlib.pyplot as plt
+
+    from .plots import plot_synthetic
+    from .synthetic import generate_throw, write_video
+
+    throw = generate_throw(cfg.synthetic)
+    miss = ~throw.detected
+    print(f"Frames: {throw.n_frames} at {throw.fps:g} fps (dt = {throw.dt * 1000:.2f} ms), "
+          f"flight time {throw.t[-1]:.2f} s")
+    print(f"Missed: {miss.sum()} frames ({miss.mean():.0%}), "
+          f"of which off-screen: {(~throw.in_frame).sum()}")
+    print(f"Apex height: {throw.true_pos[:, 1].max():.2f} m")
+
+    out = Path(args.out)
+    png = out / "synthetic_throw.png"
+    fig = plot_synthetic(throw, png)
+    print(f"Plot saved: {png}")
+    if args.render:
+        print(f"Rendering {throw.n_frames} frames ...")
+        Path(args.render).parent.mkdir(parents=True, exist_ok=True)
+        write_video(throw, args.render, cfg.synthetic)
+        print(f"Video saved: {args.render}")
+    if args.no_show:
+        plt.close(fig)
+    else:
+        plt.show()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    # Program entry point: parse arguments, build the config, dispatch the command.
+    #
+    # Parameters:
+    #     argv: command-line arguments without the program name, e.g.
+    #           ["synth", "--seed", "7"]. None = read from sys.argv
+    #           (passing a list lets tests call main() directly).
+    # Input: the command and its flags as a list of strings.
+    # Output: exit code as an int (0 = success).
     args = build_parser().parse_args(argv)
     cfg = apply_overrides(default_config(), args)
 
-    # Each command is wired up in the stage that builds it.
-    not_yet = {"synth": 1, "label": 7, "calibrate": 7, "track": 9}
+    if args.command == "synth":
+        return run_synth(cfg, args)
+
+    if args.command == "kalman":
+        return run_kalman(cfg, args)
+    if args.command == "gimbal":
+        return run_gimbal(cfg, args)
+    if args.command == "aim":
+        return run_aim(cfg, args)
+    if args.command == "detect":
+        return run_detect(cfg, args)
+    if args.command == "hsv":
+        from .hsv_tool import run_hsv_tool
+        return run_hsv_tool(args.video, cfg.detection)
+
+    # Remaining commands are wired up in the stage that builds them.
+    not_yet = {"label": 7, "calibrate": 7, "track": 9}
     print(f"'{args.command}' is not implemented yet (arrives in stage {not_yet[args.command]}).")
     print(f"Loaded config OK: delay={cfg.gimbal.delay_ms} ms, slew={cfg.gimbal.max_slew_dps} deg/s")
     return 0

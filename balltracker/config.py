@@ -114,6 +114,11 @@ class SyntheticConfig:
     launch_speed_mps: float = 6.0
     launch_angle_deg: float = 55.0
     gravity_mps2: float = 9.81
+    # Air drag: a_drag = -k * |v| * v. k = 0.5*rho*Cd*A/m ≈ 0.02 /m for a
+    # tennis ball. Real balls DO slow down, so the Kalman filter's
+    # constant-acceleration model is slightly wrong, just like in reality.
+    # Set 0 for perfect textbook physics.
+    drag_per_m: float = 0.02
     noise_sigma_m: float = 0.008                     # detection jitter
     dropout_rate: float = 0.05                       # random single missed frames
     n_dropout_bursts: int = 2                        # occlusion-like gaps
@@ -121,9 +126,10 @@ class SyntheticConfig:
     seed: int = 42                                   # reproducible tests
     # Rendering (for testing the detector without real footage)
     frame_size_px: tuple[int, int] = (1280, 720)     # (width, height)
-    px_per_m: float = 300.0
+    px_per_m: float = 250.0                          # frame = 5.1 m x 2.9 m
     ball_radius_m: float = 0.033                     # tennis ball
     ball_color_bgr: tuple[int, int, int] = (0, 140, 255)  # orange (OpenCV is BGR)
+    sensor_noise_sigma: float = 3.0                  # per-pixel grain, 0-255 scale
 
 
 @dataclass
@@ -140,6 +146,10 @@ class Config:
 
 
 def default_config() -> Config:
-    """Fresh config object. Fresh each call, so one test changing a value
-    can never leak into another test."""
+    # Fresh config object. Fresh each call, so one test changing a value
+    # can never leak into another test.
+    #
+    # Parameters: none.
+    # Input: nothing.
+    # Output: a new Config with every section at its default values.
     return Config()
