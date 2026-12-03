@@ -8,7 +8,7 @@ Subcommands (like `git commit`, `git push`) keep each tool's options separate:
     gimbal     show the gimbal's delay and slew limit on a fake throw
     detect     run only the ball detector on a video, save an annotated copy
     hsv        interactive HSV range tuner
-    calibrate  click the yardstick ends to get metres-per-pixel
+    calibrate  set the scale from any object of known size (or the ball itself) to get metres-per-pixel
     label      click-to-label ground truth frames
 """
 
@@ -110,12 +110,23 @@ def build_parser() -> argparse.ArgumentParser:
     hsv.add_argument("video")
     add_hsv_flags(hsv)
 
-    cal = sub.add_parser("calibrate", help="click the yardstick ends")
+    cal = sub.add_parser("calibrate", help="set the scale (px per metre) from any object of known size")
     cal.add_argument("video")
+    cal.add_argument("--length-m", type=float,
+                     help="real distance between the two points you click, in metres (e.g. 0.2794 = long edge of US Letter)")
+    cal.add_argument("--points", type=float, nargs=4, metavar=("U1", "V1", "U2", "V2"),
+                     help="give the two pixel points directly instead of clicking")
+    cal.add_argument("--ball-diameter-cm", type=float,
+                     help="no reference object: use the detected ball size instead (tennis ball = 6.7)")
+    cal.add_argument("--frame", type=int, default=0, help="frame to show when clicking")
+    cal.add_argument("--no-fallback", action="store_true", help="colour only, no background subtraction")
+    add_hsv_flags(cal)
 
     label = sub.add_parser("label", help="hand-label ball positions")
     label.add_argument("video")
     label.add_argument("--count", type=int, default=100, help="frames to label")
+    label.add_argument("--start", type=int, default=0, help="first frame to sample (e.g. when the throw begins)")
+    label.add_argument("--end", type=int, help="last frame to sample (default: end of video)")
 
     return parser
 
@@ -219,7 +230,7 @@ def run_gimbal_video(cfg: Config, args: argparse.Namespace) -> int:
     import cv2
     import numpy as np
 
-    from .calibration import PixelScale
+    from .calibration import PixelScale, calibration_path, load_calibration
     from .detector import BallDetector
     from .gimbal import CameraModel, SimulatedGimbal, angle_distance_deg
     from .kalman import KalmanFilter
@@ -233,8 +244,11 @@ def run_gimbal_video(cfg: Config, args: argparse.Namespace) -> int:
     w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     if fps in cfg.video.suspicious_fps:
         print(f"Warning: file says {fps:g} fps. If this was slow-mo, pass --fps 240 (or 120).")
-    px_per_m = args.px_per_m or cfg.calibration.fallback_px_per_m
-    if not args.px_per_m:
+    saved = None if args.px_per_m else load_calibration(calibration_path(args.video))
+    if saved:
+        print(f"Using saved calibration: {saved:.0f} px/m ({calibration_path(args.video)})")
+    px_per_m = args.px_per_m or saved or cfg.calibration.fallback_px_per_m
+    if not (args.px_per_m or saved):
         print(f"Warning: no calibration, assuming {px_per_m:g} px/m. Angles are fine, but "
               f"metres, speeds and the filter's noise settings are only approximate.")
 
@@ -298,6 +312,80 @@ def run_gimbal_video(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def run_calibrate(cfg: Config, args: argparse.Namespace) -> int:
+    # Run the `calibrate` command: work out pixels-per-metre and save it next to
+    # the labels, where `aim` and `gimbal` find it automatically.
+    #
+    # Three ways, no yardstick required:
+    #   1. click two points on any object of known length (--length-m)
+    #   2. pass the two points directly (--points, plus --length-m)
+    #   3. use the ball's own size (--ball-diameter-cm)
+    #
+    # Parameters:
+    #     cfg:  full Config (detection settings used for the ball method).
+    #     args: parsed flags.
+    # Input: the config and the `calibrate` command's flags.
+    # Output: exit code as an int (0 = success, 1 = failure). Writes
+    #         data/labels/<video>_calibration.json.
+    import cv2
+    import numpy as np
+
+    from .calibration import calibration_path, save_calibration, scale_from_ball, scale_from_points
+
+    path = calibration_path(args.video)
+    if args.ball_diameter_cm:
+        from .detector import BallDetector
+
+        cap = cv2.VideoCapture(args.video)
+        if not cap.isOpened():
+            print(f"Could not open {args.video}")
+            return 1
+        det = BallDetector(cfg.detection)
+        radii = []
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            d = det.detect(frame)
+            if d is not None and d.method == "color":
+                radii.append(d.radius_px)
+        cap.release()
+        if not radii:
+            print("The ball was never detected, so its size can't be measured. Tune the colour first (try --red).")
+            return 1
+        px_per_m = scale_from_ball(radii, args.ball_diameter_cm / 100.0)
+        spread = (np.percentile(radii, 90) - np.percentile(radii, 10)) / np.median(radii)
+        save_calibration(path, px_per_m, "ball", ball_diameter_cm=args.ball_diameter_cm,
+                         median_radius_px=float(np.median(radii)), detections=len(radii))
+        print(f"Ball radius {np.median(radii):.1f} px over {len(radii)} detections "
+              f"(10-90% spread {spread:.0%}) -> {px_per_m:.0f} px/m")
+        print("Accuracy is limited by the ball's real size and motion blur; a ruler-measured object is better.")
+    else:
+        if not args.length_m:
+            print("Tell me the real length between the two points: --length-m 0.2794 "
+                  "(metres). Common sizes: US Letter 0.2159 x 0.2794, A4 0.210 x 0.297, credit card 0.0856.")
+            return 1
+        if args.points:
+            p1, p2 = (args.points[0], args.points[1]), (args.points[2], args.points[3])
+        else:
+            from .calibrate_tool import pick_two_points
+
+            picked = pick_two_points(args.video, args.frame)
+            if picked is None:
+                print("Cancelled; nothing saved.")
+                return 1
+            p1, p2 = picked
+        try:
+            px_per_m = scale_from_points(p1, p2, args.length_m)
+        except ValueError as exc:
+            print(f"Can't calibrate: {exc}")
+            return 1
+        save_calibration(path, px_per_m, "points", points=[list(p1), list(p2)], reference_length_m=args.length_m)
+        print(f"{np.hypot(p2[0] - p1[0], p2[1] - p1[1]):.1f} px = {args.length_m:g} m -> {px_per_m:.0f} px/m")
+    print(f"Saved: {path}  (`aim` and `gimbal` will use it automatically)")
+    return 0
+
+
 def _aim_source(cfg: Config, args: argparse.Namespace):
     # Where the `aim` command gets its frames from: a fake throw or a real video.
     #
@@ -340,9 +428,17 @@ def _aim_source(cfg: Config, args: argparse.Namespace):
     w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     if fps in cfg.video.suspicious_fps:
         print(f"Warning: file says {fps:g} fps. If this was slow-mo, pass --fps 240 (or 120).")
+    from .calibration import calibration_path, load_calibration
+
+    if not args.px_per_m:
+        saved = load_calibration(calibration_path(args.video))
+        if saved:
+            args.px_per_m = saved                # downstream code treats it as given
+            print(f"Using saved calibration: {saved:.0f} px/m ({calibration_path(args.video)})")
     px_per_m = args.px_per_m or cfg.calibration.fallback_px_per_m
     if not args.px_per_m:
-        print(f"Warning: no calibration, assuming {px_per_m:g} px/m (angles are fine; metres are approximate).")
+        print(f"Warning: no calibration, assuming {px_per_m:g} px/m (angles are fine; metres are approximate)."
+              f" Run `calibrate` to fix this.")
     scale = PixelScale(px_per_m, h)
     detector = BallDetector(cfg.detection)
 
@@ -691,14 +787,20 @@ def main(argv: list[str] | None = None) -> int:
         return run_gimbal(cfg, args)
     if args.command == "aim":
         return run_aim(cfg, args)
+    if args.command == "calibrate":
+        return run_calibrate(cfg, args)
     if args.command == "detect":
         return run_detect(cfg, args)
     if args.command == "hsv":
         from .hsv_tool import run_hsv_tool
         return run_hsv_tool(args.video, cfg.detection)
 
+    if args.command == "label":
+        from .labeler import run_labeler
+        return run_labeler(args.video, args.count, args.start, args.end)
+
     # Remaining commands are wired up in the stage that builds them.
-    not_yet = {"label": 7, "calibrate": 7, "track": 9}
+    not_yet = {"track": 9}
     print(f"'{args.command}' is not implemented yet (arrives in stage {not_yet[args.command]}).")
     print(f"Loaded config OK: delay={cfg.gimbal.delay_ms} ms, slew={cfg.gimbal.max_slew_dps} deg/s")
     return 0

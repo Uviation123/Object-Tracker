@@ -76,3 +76,100 @@ class PixelScale:
         # Input: a single distance in pixels (no axis flip, it's not a position).
         # Output: the same distance in metres (float).
         return pixels / self.px_per_m
+
+
+# ------------------------------------------------------------------ calibration files
+#
+# No yardstick? Any object of KNOWN length works, as long as it lies in the same
+# plane the ball flies through. A few common ones (centimetres):
+#   US Letter paper  21.59 (short edge)  27.94 (long edge)
+#   A4 paper         21.0  (short edge)  29.7  (long edge)
+#   credit card       8.56 (long edge)    5.40 (short edge)
+#   standard door    203 (height)
+# Or use the ball itself if you know its diameter (tennis ball 6.7 cm).
+
+import json
+import math
+from pathlib import Path
+
+
+def scale_from_points(p1: tuple[float, float], p2: tuple[float, float], length_m: float) -> float:
+    # Pixels per metre from two clicked points that are `length_m` apart in the scene.
+    #
+    # Parameters:
+    #     p1, p2:   the two points in pixels (u, v).
+    #     length_m: the real distance between them in metres (> 0).
+    # Input: two pixel positions and the real length between them.
+    # Output: px_per_m as a float. Raises ValueError if the points coincide or
+    #         the length isn't positive.
+    if length_m <= 0:
+        raise ValueError("length_m must be positive")
+    d = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+    if d < 1e-6:
+        raise ValueError("the two points are the same")
+    return d / length_m
+
+
+def scale_from_ball(radii_px: list[float], diameter_m: float) -> float:
+    # Pixels per metre from the ball's own size.
+    #
+    # Uses the MEDIAN detected radius, so a few badly-blurred frames don't matter.
+    # Less accurate than a ruler (a one-pixel radius error is several percent
+    # for a small ball), but needs no reference object.
+    #
+    # Parameters:
+    #     radii_px:   detected ball radii in pixels, one per detection.
+    #     diameter_m: the ball's real diameter in metres (> 0).
+    # Input: radius measurements and the known diameter.
+    # Output: px_per_m as a float. Raises ValueError if there are no radii.
+    if not radii_px:
+        raise ValueError("no ball detections to measure")
+    if diameter_m <= 0:
+        raise ValueError("diameter_m must be positive")
+    radii = sorted(radii_px)
+    median_r = radii[len(radii) // 2] if len(radii) % 2 else (radii[len(radii) // 2 - 1] + radii[len(radii) // 2]) / 2
+    return 2.0 * median_r / diameter_m
+
+
+def calibration_path(video_path: str, folder: str = "data/labels") -> Path:
+    # Where a video's calibration file lives: <folder>/<video name>_calibration.json.
+    #
+    # Parameters:
+    #     video_path: path to the video.
+    #     folder:     directory for label/calibration files.
+    # Input: a video path.
+    # Output: the Path of its calibration file (may not exist yet).
+    return Path(folder) / f"{Path(video_path).stem}_calibration.json"
+
+
+def save_calibration(path: str | Path, px_per_m: float, method: str, **details) -> None:
+    # Write a calibration file (small JSON, safe to commit unlike the video).
+    #
+    # Parameters:
+    #     path:      output file; parent folders are created.
+    #     px_per_m:  the scale.
+    #     method:    how it was obtained, e.g. "points" or "ball".
+    #     **details: anything worth keeping (points, reference length, ...).
+    # Input: a path, the scale and notes.
+    # Output: nothing; writes the file.
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"px_per_m": px_per_m, "method": method, **details}, indent=2),
+                    encoding="utf-8")
+
+
+def load_calibration(path: str | Path) -> float | None:
+    # Read the scale from a calibration file.
+    #
+    # Parameters:
+    #     path: the calibration JSON.
+    # Input: a file path.
+    # Output: px_per_m as a float, or None if the file doesn't exist.
+    #         Raises ValueError if it exists but has no usable scale.
+    path = Path(path)
+    if not path.exists():
+        return None
+    value = json.loads(path.read_text(encoding="utf-8")).get("px_per_m")
+    if not isinstance(value, (int, float)) or value <= 0:
+        raise ValueError(f"{path} has no valid px_per_m")
+    return float(value)
