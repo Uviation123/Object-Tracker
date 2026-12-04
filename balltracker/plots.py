@@ -237,3 +237,33 @@ def plot_aim(log: dict[str, np.ndarray], hit_radius_deg: float, delay_ms: float,
         Path(save_path).parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(save_path, dpi=130)
     return fig
+
+
+def plot_results(log: dict[str, np.ndarray], stats: dict, gravity: float = 9.81,
+                 save_path: str | Path | None = None) -> plt.Figure:
+    # The headline numbers: hit rate per mode, and the filter's gravity estimate.
+    #
+    # Parameters:
+    #     log:       the pipeline log (uses t and acc).
+    #     stats:     {mode: AimStats} for "chase" and "predict".
+    #     gravity:   reference value in m/s^2.
+    #     save_path: where to write the PNG; None = don't save.
+    # Input: the run's log and summary.
+    # Output: the matplotlib Figure (the caller shows or closes it).
+    apply_style()
+    fig, (ax_h, ax_g) = plt.subplots(1, 2, figsize=(12, 4.4), gridspec_kw={"width_ratios": [1, 2]})
+    rates = [np.nan_to_num(stats[m].hit_rate) * 100 for m in ("chase", "predict")]
+    bars = ax_h.bar(["Chase", "Predict"], rates, color=[COLORS["measured"], COLORS["predicted"]], width=0.6)
+    ax_h.bar_label(bars, fmt="%.0f%%", padding=3)
+    ax_h.set(ylabel="frames on target (%)", ylim=(0, 110), title="Hit rate")
+
+    ax_g.axhline(-gravity, color=COLORS["truth"], lw=1.2, ls="--", label=f"Gravity (-{gravity})")
+    ax_g.plot(log["t"], log["acc"][:, 1], color=COLORS["filtered"], label="Estimated ay")
+    ax_g.set(xlabel="time (s)", ylabel="vertical acceleration (m/s²)",
+             ylim=(-gravity * 2.2, gravity * 0.6), title="Learned gravity")
+    ax_g.legend(loc="lower right", fontsize=8)
+    fig.tight_layout()
+    if save_path is not None:
+        Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(save_path, dpi=130)
+    return fig

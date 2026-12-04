@@ -49,12 +49,17 @@ def build_parser() -> argparse.ArgumentParser:
     src = track.add_mutually_exclusive_group(required=True)
     src.add_argument("video", nargs="?", help="path to a video file")
     src.add_argument("--webcam", action="store_true", help="use the live webcam")
-    track.add_argument("--labels", help="ground-truth JSON for accuracy metrics")
+    track.add_argument("--labels", help="ground-truth JSON (default: data/labels/<video>.json if it exists)")
     track.add_argument("--fps", type=float, help="override the video's fps")
     track.add_argument("--delay-ms", type=float, help="gimbal command delay")
     track.add_argument("--slew-dps", type=float, help="gimbal max turn speed (deg/s)")
     track.add_argument("--lookahead-ms", type=float, help="predict-mode lead time")
     track.add_argument("--out", default="outputs", help="output folder")
+    track.add_argument("--px-per-m", type=float, help="scale (default: saved calibration)")
+    track.add_argument("--playback-fps", type=float, help="playback speed of the output video (default 10)")
+    track.add_argument("--no-show", action="store_true", help="save charts without opening windows")
+    track.add_argument("--no-fallback", action="store_true", help="colour only, no background subtraction")
+    add_hsv_flags(track)
 
     synth = sub.add_parser("synth", help="generate and plot a fake throw")
     synth.add_argument("--seed", type=int, help="random seed")
@@ -92,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
     aim.add_argument("--delay-ms", type=float, help="gimbal command delay")
     aim.add_argument("--slew-dps", type=float, help="gimbal max turn speed (deg/s)")
     aim.add_argument("--lookahead-ms", type=float, help="predict-mode lead time (default: the gimbal delay)")
-    aim.add_argument("--render", metavar="VIDEO", help="save a video showing both crosshairs")
+    aim.add_argument("--render", metavar="VIDEO", help="save a side-by-side chase | predict video")
     aim.add_argument("--playback-fps", type=float,
                      help="playback speed of --render (default 30 for a fake throw, 10 for real video)")
     aim.add_argument("--no-fallback", action="store_true", help="colour only, no background subtraction")
@@ -471,81 +476,47 @@ def run_aim(cfg: Config, args: argparse.Namespace) -> int:
     import matplotlib.pyplot as plt
     import numpy as np
 
-    from .aiming import MODES, DualAimer
-    from .gimbal import CameraModel, angle_distance_deg
+    from .aiming import MODES
+    from .gimbal import CameraModel
     from .metrics import FrameTimer, aim_stats, error_stats, horizon_frames, prediction_error_cm
-    from .overlay import draw_aim_view
-    from .plots import plot_aim
+    from .overlay import SideBySide
+    from .pipeline import run_pipeline
+    from .plots import plot_aim, plot_results
 
     src = _aim_source(cfg, args)
     if src is None:
         return 1
     w, h, fps, scale, frames, cleanup = src
     cam = CameraModel.from_config(cfg.gimbal, w, h)
-    aimer = DualAimer(cfg.kalman, cfg.gimbal, cfg.aiming, cam, scale)
     dt = 1.0 / fps
+    horizon_s = cfg.metrics.prediction_horizon_ms / 1000.0
 
-    writer = None
+    writer, on_frame = None, None
     if args.render:
         Path(args.render).parent.mkdir(parents=True, exist_ok=True)
         writer = cv2.VideoWriter(args.render, cv2.VideoWriter_fourcc(*"mp4v"),
-                                 args.playback_fps or (30.0 if not args.video else min(fps, 10.0)), (w, h))
+                                 args.playback_fps or (30.0 if not args.video else min(fps, 10.0)), (2 * w, h))
+        view = SideBySide(cfg.overlay.trail_length)
 
-    rows = {k: [] for k in ("t", "ball", "chase", "predict", "err_chase", "err_predict")}
-    pred_kf, pred_hold, truth_m, radii = [], [], [], []
-    horizon_s = cfg.metrics.prediction_horizon_ms / 1000.0
-    trails = {m: [] for m in MODES}
+        def on_frame(frame, result):
+            writer.write(view.draw(frame, result))
+
     timer = FrameTimer()
-    nan2 = (np.nan, np.nan)
-    frame_iter = iter(frames)
-    for i in range(10 ** 9):
-        # Real video: decoding + detection happen inside next(), so they are timed.
-        # Fake throw: next() only renders a picture and detection is simulated, so
-        # only the filter + aiming are timed.
-        if args.video:
-            timer.start()
-        item = next(frame_iter, None)
-        if item is None:
-            break
-        frame, z, ball_px, ball_r_px = item
-        t = i * dt
-        if not args.video:
-            timer.start()
-        angles = aimer.step(t, dt, z)
-        timer.stop()
-
-        ball = cam.pixel_to_angles(*ball_px) if ball_px else None
-        rows["t"].append(t)
-        rows["ball"].append(ball or nan2)
-        truth_m.append(scale.to_world(np.array(ball_px)) if ball_px else nan2)
-        pred_kf.append(aimer.kf.predict_ahead(horizon_s) if angles else nan2)
-        pred_hold.append(aimer.kf.position if angles else nan2)
-        radii.append(cam.angular_radius_deg(ball_r_px) if ball_px else np.nan)
-        for m in MODES:
-            rows[m].append(angles[m] if angles else nan2)
-        errs, hits = {m: None for m in MODES}, {m: False for m in MODES}
-        for m in MODES:
-            if angles and ball:
-                errs[m] = angle_distance_deg(ball, angles[m])
-                hits[m] = errs[m] <= radii[-1]
-            rows[f"err_{m}"].append(errs[m] if errs[m] is not None else np.nan)
-        if writer:
-            if angles:
-                aims = {m: cam.angles_to_pixel(*angles[m]) for m in MODES}
-                for m in MODES:
-                    trails[m] = (trails[m] + [aims[m]])[-40:]
-                frame = draw_aim_view(frame, aims, ball_px, errs, hits, trails)
-            writer.write(frame)
+    # A fake throw's detection is simulated, so only the filter + aiming are timed.
+    log, lead_s = run_pipeline(cfg, frames, w, h, fps, scale, timer=timer,
+                               time_source=bool(args.video), on_frame=on_frame)
     cleanup()
     if writer:
         writer.release()
         print(f"Video saved: {args.render}")
+    if not len(log["t"]):
+        print("The video has no readable frames.")
+        return 1
 
-    log = {k: np.array(v, dtype=float) for k, v in rows.items()}
-    radius = np.array(radii)
+    radius = log["radius"]
     r_deg = float(np.nanmean(radius)) if not np.all(np.isnan(radius)) else 0.0
     print(f"Gimbal: {cfg.gimbal.delay_ms:g} ms delay, {cfg.gimbal.max_slew_dps:g} deg/s limit;"
-          f" predict looks {aimer.lead_s * 1000:g} ms ahead; ball radius {r_deg:.2f} deg")
+          f" predict looks {lead_s * 1000:g} ms ahead; ball radius {r_deg:.2f} deg")
 
     print("\nAiming (angle between gimbal and ball; on target = within the ball's radius)")
     for m in MODES:
@@ -554,8 +525,8 @@ def run_aim(cfg: Config, args: argparse.Namespace) -> int:
               f"median {st.median_deg:5.2f}, worst {st.worst_deg:5.2f} deg")
 
     k = horizon_frames(horizon_s, fps)
-    kf_err = error_stats(prediction_error_cm(np.array(pred_kf), np.array(truth_m), k))
-    hold_err = error_stats(prediction_error_cm(np.array(pred_hold), np.array(truth_m), k))
+    kf_err = error_stats(prediction_error_cm(log["pred_m"], log["truth_m"], k))
+    hold_err = error_stats(prediction_error_cm(log["hold_m"], log["truth_m"], k))
     print(f"\nForecast {k} frames (~{k * dt * 1000:.0f} ms) ahead, error in cm"
           f"{' (at the assumed 400 px/m)' if args.video and not args.px_per_m else ''}")
     print(f"  Kalman   median {kf_err.median:6.2f}, mean {kf_err.mean:6.2f}, 95% under {kf_err.p95:6.2f}  ({kf_err.n} forecasts)")
@@ -567,13 +538,50 @@ def run_aim(cfg: Config, args: argparse.Namespace) -> int:
 
     name = Path(args.video).stem if args.video else "synthetic"
     png = Path(args.out) / f"aim_{name}.png"
-    fig = plot_aim(log, r_deg, cfg.gimbal.delay_ms, aimer.lead_s * 1000, png)
+    fig = plot_aim(log, r_deg, cfg.gimbal.delay_ms, lead_s * 1000, png)
     print(f"Plot saved: {png}")
+    if getattr(args, "label_data", None):
+        from .evaluate import evaluate, format_report
+
+        print(format_report(evaluate(log, args.label_data, cam, scale, k)))
+
+    results_png = Path(args.out) / f"results_{name}.png"
+    stats = {m: aim_stats(log[f"err_{m}"], radius) for m in MODES}
+    gravity = None if args.video else cfg.synthetic.gravity_mps2
+    fig2 = plot_results(log, stats, gravity or 9.81, results_png)
+    print(f"Plot saved: {results_png}")
     if args.no_show:
         plt.close(fig)
+        plt.close(fig2)
     else:
         plt.show()
     return 0
+
+
+def run_track(cfg: Config, args: argparse.Namespace) -> int:
+    # Run the `track` command: the whole chain on a real video. Writes the
+    # side-by-side video and charts, and scores against hand labels if present.
+    #
+    # Input: the config and the `track` command's flags.
+    # Output: exit code as an int (0 = success, 1 = failure).
+    from pathlib import Path
+
+    from .labeler import labels_path, load_labels
+
+    if args.webcam:
+        print("Webcam mode is not implemented yet (arrives in stage 10).")
+        return 1
+    path = Path(args.labels) if args.labels else labels_path(args.video)
+    if args.labels and not path.exists():          # fail before the slow part
+        print(f"Label file not found: {path}")
+        return 1
+    args.label_data = load_labels(path)
+    if args.label_data:
+        print(f"Scoring against {len(args.label_data)} labelled frames from {path}")
+    else:
+        print("No hand labels: accuracy below is measured against the detector itself.")
+    args.render = str(Path(args.out) / f"{Path(args.video).stem}_side_by_side.mp4")
+    return run_aim(cfg, args)
 
 
 def run_gimbal(cfg: Config, args: argparse.Namespace) -> int:
@@ -799,11 +807,7 @@ def main(argv: list[str] | None = None) -> int:
         from .labeler import run_labeler
         return run_labeler(args.video, args.count, args.start, args.end)
 
-    # Remaining commands are wired up in the stage that builds them.
-    not_yet = {"track": 9}
-    print(f"'{args.command}' is not implemented yet (arrives in stage {not_yet[args.command]}).")
-    print(f"Loaded config OK: delay={cfg.gimbal.delay_ms} ms, slew={cfg.gimbal.max_slew_dps} deg/s")
-    return 0
+    return run_track(cfg, args)          # argparse guarantees the command is "track"
 
 
 if __name__ == "__main__":
