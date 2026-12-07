@@ -53,10 +53,22 @@ def _args(out: Path, video: str | None, render: Path) -> Namespace:
                      playback_fps=None, label_data=None, fps=None, seed=None)
 
 
+def _ffmpeg() -> str | None:
+    # A system ffmpeg if there is one, else the binary bundled with the imageio-ffmpeg
+    # pip package, so the same code works on a laptop and in the Docker image.
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
 def _to_h264(src: Path) -> Path:
-    # OpenCV writes mp4v, which browsers will not play. Re-encode to H.264 if
-    # ffmpeg is installed (it is in the Docker image); otherwise leave as is.
-    ffmpeg = shutil.which("ffmpeg")
+    # OpenCV writes mp4v, which browsers will not play. Re-encode to H.264 with ffmpeg.
+    ffmpeg = _ffmpeg()
     if not ffmpeg:
         return src
     dst = src.with_name(src.stem + "_web.mp4")
