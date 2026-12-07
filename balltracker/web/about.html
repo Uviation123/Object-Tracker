@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How it works - Ball tracker</title>
+<style>
+  body{font:16px/1.6 system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#1b1f24}
+  nav a{margin-right:1rem} h1{margin-bottom:.2rem} h2{margin-top:2.2rem;border-bottom:1px solid #d0d7de;padding-bottom:.3rem}
+  .sub{color:#57606a;margin-top:0}
+  .note{background:#fff8c5;border:1px solid #d4a72c;border-radius:6px;padding:.7rem 1rem}
+  table{border-collapse:collapse;width:100%;margin:1rem 0} th,td{border:1px solid #d0d7de;padding:.4rem .6rem;text-align:left;vertical-align:top}
+  th{background:#f6f8fa} img{max-width:100%;border-radius:6px} code{background:#f6f8fa;padding:.1rem .3rem;border-radius:4px}
+  pre{background:#f6f8fa;padding:1rem;border-radius:6px;overflow:auto;font-size:13px}
+  figcaption{color:#57606a;font-size:14px}
+</style></head><body>
+<nav><a href="/">Try it</a> <a href="/about"><b>How it works</b></a></nav>
+<h1>How it works</h1>
+<p class="sub">A ball tracker that follows a thrown ball, predicts where it is going, and aims a simulated gimbal at it, plus a simulated radar.</p>
+
+<h2>The big picture</h2>
+<pre>video frame -> detector -> Kalman filter -> gimbal aiming -> overlay and charts
+ (find ball)   (smooth + predict)  (chase or predict)</pre>
+<p>Each frame goes through the same chain. The detector finds the ball in the image, the Kalman filter turns those noisy
+detections into a smooth path with a speed and a forecast, and two simulated gimbals use that path to aim. Everything is
+plain Python with only NumPy, OpenCV and Matplotlib: there is no machine learning and no trained model.</p>
+
+<h2>1. Detector: finding the ball</h2>
+<p>The detector looks for the ball by <b>colour</b>. It converts each frame to HSV, keeps the pixels inside the ball's colour range
+(orange by default, red is supported), cleans up speckle, and picks the blob that is round enough and the right size.
+If the colour method finds nothing, it falls back to <b>background subtraction</b>: it learns what the still background looks
+like over about 200 frames and treats whatever moves as the ball.</p>
+<p><b>What this means for uploads:</b> it works best with a brightly coloured ball on a plain background and a camera that does not move.
+Other colours, busy backgrounds or a shaky camera will give poor tracking, because the colour range is tuned for an orange ball.</p>
+
+<h2>2. Kalman filter: smoothing and predicting</h2>
+<p>Detections are noisy and sometimes missing (the ball is hidden, blurred or off-screen). A Kalman filter keeps a running best guess of the
+ball's state: position, velocity <i>and acceleration</i>, together with how unsure it is about each.</p>
+<ul>
+<li><b>Predict:</b> move the state forward using constant-acceleration motion, and let the uncertainty grow.</li>
+<li><b>Update:</b> when a detection arrives, compare it with the prediction and nudge the state toward it. The Kalman gain decides how much
+to trust the measurement versus the prediction. The uncertainty shrinks.</li>
+<li><b>Missed frames:</b> the filter just predicts without updating, so it carries on along the arc and honestly becomes less sure. After 15 misses in a row it drops the track.</li>
+</ul>
+<p>Because acceleration is part of the state, the filter <b>learns gravity</b> (it settles near 9.81 m/s&sup2;) instead of having it hard-coded, and it can absorb a little air drag.
+This is also what lets it <b>forecast</b> a fraction of a second ahead.</p>
+
+<h2>3. Simulated gimbal</h2>
+<p>A real camera gimbal cannot point instantly. The simulated one has a <b>100 ms command delay</b> and a <b>200 degrees per second</b> turning limit.
+Those two limits are the whole reason prediction matters: by the time a command takes effect, the ball has moved.</p>
+
+<h2>4. Chase vs predict</h2>
+<p>The same detections drive two gimbals side by side:</p>
+<table>
+<tr><th>Mode</th><th>Aims at</th><th>Result</th></tr>
+<tr><td><b>Chase</b></td><td>where the ball is <i>now</i></td><td>Always arrives late, so it lags behind the ball.</td></tr>
+<tr><td><b>Predict</b></td><td>where the Kalman filter says the ball will be after the delay (100-200 ms ahead)</td><td>Lands on the ball far more often.</td></tr>
+</table>
+<p>A frame counts as a <b>hit</b> when the angle between the gimbal and the ball is smaller than the ball's own angular radius.
+The report on the results page lists the hit rate and aiming error for both modes, and the forecast error of the Kalman filter against a "hold" baseline
+that assumes the ball stays where it is.</p>
+
+<h2>5. The random throw</h2>
+<p>There is no video here: the app <b>simulates a throw</b> with a random launch speed, angle, start position and drag, using proper physics (RK4 integration).
+It then adds realistic imperfections: jittery detections, random dropped frames and two longer gaps like an occlusion, and renders it as a 240 fps video.
+Because the true path is known exactly, the charts can show how close the tracker gets to the truth. Every click gives a different arc.</p>
+
+<h2>6. Your own video</h2>
+<p>Uploads (up to 15 seconds, 30 MB, 1280 px wide) go through the same chain with the real detector. Without a calibration the app assumes
+400 pixels per metre, so <b>angles are reliable but metres and speeds are only approximate</b>. With no hand-labelled ground truth, accuracy is measured against the detector itself.</p>
+
+<h2>7. The simulated radar</h2>
+<p class="note"><b>This radar is simulated.</b> There is no radar hardware and no recorded radar data. The code <i>generates</i> the signal a 60 GHz FMCW radar chip
+would record, then <i>processes</i> it the way the chip's firmware does. The settings are modelled on the TI IWR6843, but nothing here has been measured on a real device.</p>
+<figure><img src="/static/radar_view.png" alt="camera, range-Doppler map and radar screen">
+<figcaption>Left to right: the camera view (the orange line is where the radar says the ball is sideways), the range-Doppler map with the detection circled, and the radar screen.</figcaption></figure>
+
+<h3>How an FMCW radar works</h3>
+<p>The radar sends a chirp whose frequency sweeps upward. The echo from the ball comes back delayed, so when it is mixed with what is being sent, the result is a tone
+whose <b>frequency tells the range</b>. Sending 128 chirps in a row, the echo's phase changes a little from chirp to chirp in proportion to the ball's speed, so the <b>phase change tells the speed</b>.
+Four receive antennas see slightly different phases, which tells the <b>angle</b>.</p>
+
+<h3>The processing chain</h3>
+<table>
+<tr><th>Step</th><th>What it does</th></tr>
+<tr><td>Range FFT</td><td>An FFT across the 256 samples of each chirp. Each bin is a range of 4.68 cm. A window reduces leakage from the strong wall.</td></tr>
+<tr><td>Clutter removal</td><td>Subtracts the average over chirps in each range bin. Fixed things (wall, ground) cancel exactly; the moving ball survives.</td></tr>
+<tr><td>Doppler FFT</td><td>An FFT across the 128 chirps. Each bin is a speed. The result is the range-Doppler map: a heatmap of range against speed.</td></tr>
+<tr><td>CFAR</td><td>Picks out peaks above the local noise level. The threshold adapts to the surroundings, so the false-alarm rate stays constant without hand-tuning.</td></tr>
+<tr><td>Angle FFT</td><td>An FFT across the 4 antennas gives the direction of the ball.</td></tr>
+<tr><td>Kalman filter</td><td>The same filter as the camera uses, now fed with radar range and angle, tracking in the (sideways, depth) plane.</td></tr>
+</table>
+
+<h3>Radar settings</h3>
+<table>
+<tr><th>Range resolution</th><td>4.68 cm</td><th>Max range</th><td>12 m</td></tr>
+<tr><th>Speed resolution</th><td>0.42 m/s</td><th>Max speed</th><td>&plusmn;26.9 m/s</td></tr>
+<tr><th>Sweep</th><td>60 GHz, 4 GHz wide</td><th>Frame rate</th><td>20 per second</td></tr>
+</table>
+
+<h3>Why use a radar at all?</h3>
+<p>A single camera sees sideways and height but not <b>depth</b>. The radar measures range directly, so it sees depth and the camera does not. That is the point of the comparison:
+on a typical throw the camera-only filter is more precise sideways, and the radar adds the dimension the camera is missing.</p>
+<figure><img src="/static/radar_charts.png" alt="detected vs true range, speed and angle">
+<figcaption>Radar detections against the truth. Typical errors: about 1.5 cm in range, 0.14 m/s in speed and 0.6 degrees in angle. Each page of results will differ slightly, because each throw is random.</figcaption></figure>
+
+<h3>Known limits</h3>
+<ul>
+<li><b>No height.</b> The antennas sit in a horizontal row, so the radar cannot tell how high the ball is. Assuming the radar's height adds a small bias to depth.</li>
+<li><b>Zero radial speed is invisible.</b> Clutter removal also deletes anything that is not moving toward or away from the radar, so a ball moving purely sideways would vanish. The simulated throw therefore has some motion toward the radar.</li>
+<li><b>Coarse angle.</b> Four antennas give a beam about 29 degrees wide: fine for one ball, unable to separate two.</li>
+<li><b>The sweeping line is cosmetic.</b> This radar senses every angle in each frame; the sweep just gives the screen its familiar look.</li>
+</ul>
+
+<h2>Where the numbers come from</h2>
+<p>Every figure on this page is either a setting in the code or measured from the simulation. Because the radar is simulated, its accuracy numbers say
+nothing about how a real board would perform. The source is at <a href="https://github.com/Uviation123/Object-Tracker">github.com/Uviation123/Object-Tracker</a>.</p>
+</body></html>

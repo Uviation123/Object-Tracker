@@ -24,6 +24,7 @@ os.environ.setdefault("MPLBACKEND", "Agg")          # no windows on a server
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
 
 from .service import JobError, run_radar_throw, run_random_throw, run_uploaded_video
 
@@ -138,6 +139,14 @@ def files(job_id: str, name: str) -> FileResponse:
 @app.get("/healthz")
 def health() -> dict:
     return {"ok": True}
+
+
+app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
+
+
+@app.get("/about", response_class=HTMLResponse)
+def about() -> str:
+    return (Path(__file__).parent / "about.html").read_text(encoding="utf-8")
 
 
 @app.get("/", response_class=HTMLResponse)
