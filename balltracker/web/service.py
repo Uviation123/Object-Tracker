@@ -130,3 +130,28 @@ def run_uploaded_video(video: Path, out: Path) -> dict:
     # Output: same shape as run_random_throw. Raises JobError on a bad file.
     check_video(video)
     return _run(default_config(), _args(out, str(video), out / f"{video.stem}_side_by_side.mp4"), out)
+
+
+def run_radar_throw(out: Path, seed: int | None = None) -> dict:
+    # Job 3: the SIMULATED radar watching a random throw. Produces the camera |
+    # range-Doppler | radar-screen video, plus the accuracy and tracking charts.
+    #
+    # Parameters:
+    #     out:  this job's own folder (created if missing).
+    #     seed: optional, for a repeatable throw.
+    # Output: same shape as run_random_throw.
+    from ..__main__ import run_radar_charts, run_radar_show, run_radar_track
+
+    cfg = random_throw_config(seed)
+    out.mkdir(parents=True, exist_ok=True)
+    args = Namespace(out=str(out), no_show=True, substeps=6, frame=8)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        for step in (run_radar_track, run_radar_charts, run_radar_show):
+            if step(cfg, args) != 0:
+                raise JobError("The radar simulation failed.")
+    report = "".join(line for line in buf.getvalue().splitlines(keepends=True)
+                     if not line.startswith(("Video saved", "Plot saved", "Snapshot saved")))
+    video = _to_h264(out / "radar_view.mp4")
+    return {"report": report, "video": video.name,
+            "charts": [n for n in ("radar_track.png", "radar_charts.png") if (out / n).exists()]}

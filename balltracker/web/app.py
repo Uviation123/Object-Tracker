@@ -1,6 +1,7 @@
 """The website: FastAPI app with a background job queue.
 
     POST /api/throw        start a random-throw job        -> {"id": ...}
+    POST /api/radar        start a simulated-radar job     -> {"id": ...}
     POST /api/upload       start a job on an uploaded clip -> {"id": ...}
     GET  /api/jobs/<id>    poll: queued | running | done | error
     GET  /files/<id>/<f>   the finished video / charts
@@ -24,7 +25,7 @@ os.environ.setdefault("MPLBACKEND", "Agg")          # no windows on a server
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 
-from .service import JobError, run_random_throw, run_uploaded_video
+from .service import JobError, run_radar_throw, run_random_throw, run_uploaded_video
 
 DATA_DIR = Path(os.environ.get("JOBS_DIR", "/tmp/balltracker-jobs"))
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024
@@ -86,6 +87,11 @@ def _upload_job(out: Path, video: Path) -> dict:
 @app.post("/api/throw")
 def throw() -> dict:
     return _start(run_random_throw)
+
+
+@app.post("/api/radar")
+def radar() -> dict:
+    return _start(run_radar_throw)
 
 
 @app.post("/api/upload")

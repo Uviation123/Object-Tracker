@@ -20,7 +20,12 @@
   <p>Simulates a ball thrown on a random arc, with noisy detections and dropped frames.</p>
   <button id="throw">Generate a random throw</button></div>
 
-<div class="card"><b>Option 2: your own video</b>
+<div class="card"><b>Option 2: simulated radar</b>
+  <p>A simulated 60 GHz FMCW radar (like a TI IWR6843) watches a random throw. Shows the range-Doppler map,
+  the radar screen, and how its detections compare with the truth. Takes about a minute.</p>
+  <button id="radar">Run the radar on a random throw</button></div>
+
+<div class="card"><b>Option 3: your own video</b>
   <p>Up to 15 s, 30 MB, 1280 px wide. Works best with a brightly coloured ball (orange or red) on a plain background and a still camera.</p>
   <input type="file" id="file" accept="video/*"> <button id="up">Upload and track</button></div>
 
@@ -28,7 +33,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-function busy(on){ $("throw").disabled = $("up").disabled = on; }
+function busy(on){ $("throw").disabled = $("radar").disabled = $("up").disabled = on; }
 function show(msg, err){ $("status").textContent = msg; $("status").className = err ? "err" : ""; }
 
 async function start(url, opts){
@@ -44,7 +49,7 @@ async function start(url, opts){
 async function poll(id){
   const j = await (await fetch("/api/jobs/" + id)).json();
   if (j.status === "queued" || j.status === "running"){
-    show(j.status === "queued" ? "Waiting in the queue..." : "Tracking... this takes 15-60 seconds.");
+    show(j.status === "queued" ? "Waiting in the queue..." : "Tracking... this takes up to a minute.");
     return setTimeout(() => poll(id), 1500);
   }
   busy(false);
@@ -57,6 +62,7 @@ async function poll(id){
 }
 
 $("throw").onclick = () => start("/api/throw", {method: "POST"});
+$("radar").onclick = () => start("/api/radar", {method: "POST"});
 $("up").onclick = () => {
   const file = $("file").files[0];
   if (!file) return show("Choose a video first.", true);
