@@ -41,7 +41,8 @@ def run_pipeline(cfg: Config, frames: Iterable, width: int, height: int, fps: fl
     # Parameters:
     #     cfg:           full Config.
     #     frames:        yields (frame, z, ball_px, ball_radius_px); z = detection
-    #                    in metres or None.
+    #                    in metres or None. A live source adds a 5th item, the
+    #                    frame's timestamp in seconds, which then sets t and dt.
     #     width, height: frame size in pixels.
     #     fps:           frame rate; dt = 1 / fps.
     #     scale:         metres <-> pixels.
@@ -64,17 +65,20 @@ def run_pipeline(cfg: Config, frames: Iterable, width: int, height: int, fps: fl
 
     source = iter(frames)
     i = 0
+    previous_t = 0.0
     while True:
         if time_source:
             timer.start()
         item = next(source, None)
         if item is None:
             break
-        frame, z, ball_px, ball_r_px = item
+        frame, z, ball_px, ball_r_px, *stamp = item
         if not time_source:
             timer.start()
-        t = i * dt
-        angles = aimer.step(t, dt, z)
+        t = stamp[0] if stamp else i * dt
+        step_dt = t - previous_t if stamp and i else dt
+        previous_t = t
+        angles = aimer.step(t, step_dt, z)
         timer.stop()
 
         ball = cam.pixel_to_angles(*ball_px) if ball_px else None

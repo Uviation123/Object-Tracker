@@ -133,6 +133,75 @@ class SyntheticConfig:
 
 
 @dataclass
+class RadarConfig:
+    # SIMULATED FMCW radar modelled on the TI IWR6843. Derived numbers
+    # (resolutions, limits) live in radar/params.py, not here.
+    start_freq_hz: float = 60e9
+    bandwidth_hz: float = 4e9         # swept during one ramp
+    ramp_time_s: float = 40e-6        # duration of the frequency sweep
+    chirp_period_s: float = 45e-6     # start of one chirp to the next (ramp + idle); sets max speed
+    n_chirps: int = 128               # chirps per frame (Doppler FFT length)
+    n_samples: int = 256              # ADC samples per chirp (range FFT length)
+    sample_rate_hz: float = 8e6       # complex ADC rate; 256 / 8 MHz = 32 us of the 40 us ramp
+    frame_rate_hz: float = 20.0
+    n_rx: int = 4                     # receive antennas, half a wavelength apart
+    angle_fft_size: int = 64          # 4 antenna values are zero-padded to this length (interpolation)
+
+
+@dataclass
+class CFARConfig:
+    # Cell-averaging CFAR on the range-Doppler map (radar/processing.py, R5).
+    # Sizes are HALF-widths in cells: guard_range=2 means 2 cells each side (5 wide).
+    guard_doppler: int = 2            # skipped around the cell under test (the target's own skirt)
+    guard_range: int = 2              # Hann main lobe is ~+-2 bins wide
+    train_doppler: int = 6            # cells beyond the guard used to estimate the noise
+    train_range: int = 8
+    pfa: float = 1e-6                 # allowed false-alarm probability PER CELL
+    peak_halfwidth: int = 2           # keep only the strongest hit within +-this many cells
+
+
+@dataclass
+class RadarTrackConfig:
+    # How radar detections feed the Kalman filter (radar/tracking.py, R7).
+    # The filter runs in the radar's observable plane (x right, z depth).
+    sigma_range_m: float = 0.03       # range error (one bin is 4.7 cm; measured RMS 1.5 cm)
+    sigma_angle_deg: float = 1.0      # angle error (measured RMS 0.6 deg, bins are ~1.8 deg)
+    # The antenna row cannot see height. We pretend the ball is at the radar's height; a ball
+    # `assumed_height_m` above it makes z read about h^2 / (2 z) too large. Counted as noise.
+    assumed_height_m: float = 1.0
+    gate_m: float = 1.5               # ignore detections farther than this from the prediction
+    # The throw is nearly straight in this plane (no gravity here: it acts along y, which the
+    # radar cannot see), so the filter needs far less process noise than the camera one.
+    kalman: KalmanConfig = field(default_factory=lambda: KalmanConfig(
+        meas_sigma_m=0.05, process_jerk_sigma=2.0, init_vel_sigma=10.0, init_acc_sigma=5.0,
+        max_missed_frames=3))
+
+
+@dataclass
+class RadarSceneConfig:
+    # Where things are in the SIMULATED radar's world. Axes: x right, y up
+    # (both as in the synthetic throw), z = depth away from the camera.
+    radar_pos_m: tuple[float, float, float] = (2.5, 1.2, 0.0)   # next to the camera
+    # The 2D throw is lifted to 3D by giving it a depth z(t) = z0 + vz * t.
+    ball_z0_m: float = 8.0
+    ball_vz_mps: float = -3.0         # negative = flying toward the radar
+    # Echo strength. Radar equation: power ~ RCS / R^4, so amplitude ~ sqrt(RCS) / R^2.
+    ball_rcs_m2: float = 3.4e-3       # pi * r^2 for a 3.3 cm ball (optical regime at 60 GHz)
+    ref_range_m: float = 5.0
+    ball_snr_db_at_ref: float = -10.0  # per raw sample, ball at ref_range_m (FFTs add ~45 dB)
+    noise_sigma: float = 1.0          # complex receiver noise, total std per sample
+    # Fixed reflectors: (x, y, z, rcs_m2). Zero speed -> same phase every chirp.
+    clutter: tuple[tuple[float, float, float, float], ...] = (
+        (2.5, 0.0, 3.0, 0.3),          # ground patches (y = 0)
+        (1.8, 0.0, 5.5, 0.5),
+        (3.4, 0.0, 7.5, 0.5),
+        (2.5, 1.2, 10.5, 10.0),        # wall behind the throw
+        (0.8, 1.5, 10.5, 6.0),
+    )
+    seed: int = 7
+
+
+@dataclass
 class Config:
     video: VideoConfig = field(default_factory=VideoConfig)
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
@@ -143,6 +212,10 @@ class Config:
     metrics: MetricsConfig = field(default_factory=MetricsConfig)
     overlay: OverlayConfig = field(default_factory=OverlayConfig)
     synthetic: SyntheticConfig = field(default_factory=SyntheticConfig)
+    radar: RadarConfig = field(default_factory=RadarConfig)
+    radar_scene: RadarSceneConfig = field(default_factory=RadarSceneConfig)
+    cfar: CFARConfig = field(default_factory=CFARConfig)
+    radar_track: RadarTrackConfig = field(default_factory=RadarTrackConfig)
 
 
 def default_config() -> Config:

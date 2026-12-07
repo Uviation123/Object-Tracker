@@ -94,7 +94,12 @@ class KalmanFilter:
 
     # ---------------------------------------------------------------- core
 
-    def start(self, z: np.ndarray) -> None:
+    @staticmethod
+    def _sigma_vec(sigma) -> np.ndarray:
+        # Per-axis measurement std as a (2,) array: a number applies to both axes.
+        return np.broadcast_to(np.asarray(sigma, dtype=float), (2,)).copy()
+
+    def start(self, z: np.ndarray, sigma=None) -> None:
         # Begin a new track at a first detection.
         #
         # Position is known to within the detector noise. Velocity and
@@ -102,12 +107,15 @@ class KalmanFilter:
         # uncertainty; the first few measurements then pin them down quickly.
         #
         # Parameters:
-        #     z: (2,) first measured position (x, y) in metres.
+        #     z:     (2,) first measured position (x, y) in metres.
+        #     sigma: this measurement's noise std, number or (2,) in metres;
+        #            None = cfg.meas_sigma_m (the camera case).
         # Input: one position.
         # Output: nothing; sets x, P, active and clears the miss counter.
         self.x = np.zeros(6)
         self.x[:2] = z
-        self.P = np.diag([self.cfg.meas_sigma_m ** 2] * 2
+        pos_var = (self._sigma_vec(sigma) ** 2).tolist() if sigma is not None else [self.cfg.meas_sigma_m ** 2] * 2
+        self.P = np.diag(pos_var
                          + [self.cfg.init_vel_sigma ** 2] * 2
                          + [self.cfg.init_acc_sigma ** 2] * 2)
         self.active = True
@@ -124,7 +132,7 @@ class KalmanFilter:
         self.x = F @ self.x
         self.P = F @ self.P @ F.T + self._process_noise(dt)
 
-    def update(self, z: np.ndarray) -> float:
+    def update(self, z: np.ndarray, sigma=None) -> float:
         # Correct the prediction with a measurement.
         #
         # Uses the Joseph form for the covariance update. It is algebraically
@@ -132,21 +140,25 @@ class KalmanFilter:
         # despite rounding error, which matters over long runs.
         #
         # Parameters:
-        #     z: (2,) measured position (x, y) in metres.
+        #     z:     (2,) measured position (x, y) in metres.
+        #     sigma: this measurement's noise std (number or (2,), metres); None = the
+        #            fixed cfg.meas_sigma_m. A radar's noise changes with range, so
+        #            R is rebuilt per measurement: R = diag(sigma^2).
         # Input: one position.
         # Output: the NIS (normalised innovation squared), y^T S^-1 y, as a
         #         float. For a healthy filter it averages ~2 (the number of
         #         measured values); much larger means the model or noise
         #         settings don't fit the data. Updates x and P in place.
+        R = self._R if sigma is None else np.diag(self._sigma_vec(sigma) ** 2)
         y = np.asarray(z, dtype=float) - self._H @ self.x
-        S = self._H @ self.P @ self._H.T + self._R
+        S = self._H @ self.P @ self._H.T + R
         K = np.linalg.solve(S, self._H @ self.P).T          # = P H^T S^-1 (S symmetric)
         self.x = self.x + K @ y
         IKH = np.eye(6) - K @ self._H
-        self.P = IKH @ self.P @ IKH.T + K @ self._R @ K.T
+        self.P = IKH @ self.P @ IKH.T + K @ R @ K.T
         return float(y @ np.linalg.solve(S, y))
 
-    def step(self, dt: float, z: np.ndarray | None) -> bool:
+    def step(self, dt: float, z: np.ndarray | None, sigma=None) -> bool:
         # Process one video frame: predict, then update if a detection exists.
         #
         # Track life cycle: the first detection starts a track. Each missed
@@ -157,11 +169,12 @@ class KalmanFilter:
         # Parameters:
         #     dt: seconds since the previous frame (1 / fps).
         #     z:  (2,) measured position in metres, or None if nothing was found.
+        #     sigma: noise std of this measurement (see update); None = fixed config value.
         # Input: the frame's time step and its detection (or None).
         # Output: True if a track is active after this frame, else False.
         if not self.active:
             if z is not None:
-                self.start(z)
+                self.start(z, sigma)
             return self.active
         self.predict(dt)
         if z is None:
@@ -169,7 +182,7 @@ class KalmanFilter:
             if self.missed > self.cfg.max_missed_frames:
                 self.active = False
         else:
-            self.update(z)
+            self.update(z, sigma)
             self.missed = 0
         return self.active
 
