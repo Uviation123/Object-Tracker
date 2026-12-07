@@ -10,10 +10,11 @@ from __future__ import annotations
 import contextlib
 import io
 import random
+import re
 import shutil
 import subprocess
 from argparse import Namespace
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..config import Config, default_config
@@ -25,6 +26,46 @@ MAX_SIDE_PX = 1280          # bigger frames are refused rather than silently res
 
 class JobError(Exception):
     """A problem the visitor can fix (bad file, too long ...). The message is shown to them."""
+
+
+@dataclass(frozen=True)
+class Tuning:
+    """Settings a visitor may change. None = keep the default. Ranges are enforced by the web layer."""
+    delay_ms: float | None = None            # gimbal command delay
+    slew_dps: float | None = None            # gimbal top turning speed
+    lookahead_ms: float | None = None        # how far ahead "predict" aims (None = automatic)
+    meas_sigma_m: float | None = None        # detection noise the Kalman filter assumes
+    jerk_sigma: float | None = None          # how much the filter lets acceleration wander
+
+
+def apply_tuning(cfg: Config, tuning: Tuning | None) -> Config:
+    # Return a copy of cfg with the visitor's settings applied; the throw itself is untouched,
+    # so the same seed with different settings is the SAME throw, aimed differently.
+    if tuning is None:
+        return cfg
+    gimbal, aiming, kalman = cfg.gimbal, cfg.aiming, cfg.kalman
+    if tuning.delay_ms is not None:
+        gimbal = replace(gimbal, delay_ms=tuning.delay_ms)
+    if tuning.slew_dps is not None:
+        gimbal = replace(gimbal, max_slew_dps=tuning.slew_dps)
+    if tuning.lookahead_ms is not None:
+        aiming = replace(aiming, lookahead_ms=tuning.lookahead_ms)        # an explicit value wins over the clamp
+    if tuning.meas_sigma_m is not None:
+        kalman = replace(kalman, meas_sigma_m=tuning.meas_sigma_m)
+    if tuning.jerk_sigma is not None:
+        kalman = replace(kalman, process_jerk_sigma=tuning.jerk_sigma)
+    return replace(cfg, gimbal=gimbal, aiming=aiming, kalman=kalman)
+
+
+def parse_hit_rates(report: str) -> dict[str, dict[str, float]]:
+    # Pull the per-mode numbers out of run_aim's printed report, e.g.
+    #   "  chase    hit rate   0% of 259 frames | error mean  5.45, median  5.20, worst  8.70 deg"
+    # -> {"chase": {"hit_rate": 0.0, "median_deg": 5.2}, ...}. Missing lines give an empty dict.
+    found = {}
+    pattern = re.compile(r"^\s*(chase|predict)\s+hit rate\s+(\d+)%.*median\s+([\d.]+)", re.M)
+    for mode, pct, median in pattern.findall(report):
+        found[mode] = {"hit_rate": int(pct) / 100.0, "median_deg": float(median)}
+    return found
 
 
 def random_throw_config(seed: int | None = None) -> Config:
@@ -122,15 +163,18 @@ def _run(cfg: Config, args: Namespace, out: Path) -> dict:
             "charts": [p.name for p in (out / f"aim_{stem}.png", out / f"results_{stem}.png") if p.exists()]}
 
 
-def run_random_throw(out: Path, seed: int | None = None) -> dict:
+def run_random_throw(out: Path, seed: int | None = None, tuning: Tuning | None = None) -> dict:
     # Job 1: generate a random throw and track it.
     #
     # Parameters:
     #     out:  this job's own folder (created if missing).
-    #     seed: optional, for a repeatable throw.
-    # Output: {"report": text, "video": file name, "charts": [file names]}; files are inside `out`.
-    cfg = random_throw_config(seed)
-    return _run(cfg, _args(out, None, out / "synthetic_side_by_side.mp4"), out)
+    #     seed: optional; the same seed is the same throw, whatever the tuning.
+    #     tuning: optional visitor settings (gimbal, aiming, filter).
+    # Output: {"report", "video", "charts", "seed", "stats"}; files are inside `out`.
+    seed = random.randrange(1_000_000) if seed is None else seed       # fix it now so we can return it
+    cfg = apply_tuning(random_throw_config(seed), tuning)
+    result = _run(cfg, _args(out, None, out / "synthetic_side_by_side.mp4"), out)
+    return {**result, "seed": seed, "stats": parse_hit_rates(result["report"])}
 
 
 def run_uploaded_video(video: Path, out: Path) -> dict:

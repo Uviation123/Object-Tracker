@@ -11,6 +11,11 @@
   button:disabled{opacity:.5;cursor:wait}
   #status{margin:1rem 0;font-weight:600} .err{color:#cf222e}
   video,img{max-width:100%;border-radius:6px;margin:.5rem 0}
+  details{margin:.8rem 0} summary{cursor:pointer;font-weight:600}
+  .row{display:grid;grid-template-columns:11rem 1fr 6rem;gap:.6rem;align-items:center;margin:.4rem 0}
+  .row output{text-align:right;font-variant-numeric:tabular-nums} .hint{color:#57606a;font-size:14px}
+  .stats{display:flex;gap:1rem;flex-wrap:wrap;margin:.5rem 0} .stat{flex:1;min-width:12rem;border:1px solid #d0d7de;border-radius:8px;padding:.6rem 1rem}
+  .stat b{font-size:1.8rem;display:block} button.alt{background:#fff;color:#1f6feb}
   pre{background:#f6f8fa;padding:1rem;border-radius:6px;overflow:auto;font-size:13px}
 </style></head><body>
 <nav><a href="/"><b>Try it</b></a> <a href="/about">How it works</a></nav>
@@ -20,7 +25,19 @@
 
 <div class="card"><b>Option 1: random throw</b>
   <p>Simulates a ball thrown on a random arc, with noisy detections and dropped frames.</p>
-  <button id="throw">Generate a random throw</button></div>
+  <details><summary>Tune the gimbal and filter</summary>
+    <p class="hint">Change a setting, then press "Re-run this throw" to see the <i>same</i> throw tracked differently.</p>
+    <div class="row"><label for="delay_ms">Gimbal delay</label><input type="range" id="delay_ms" min="0" max="300" step="10" value="100"><output></output></div>
+    <div class="row"><label for="slew_dps">Gimbal speed limit</label><input type="range" id="slew_dps" min="20" max="720" step="10" value="200"><output></output></div>
+    <div class="row"><label for="lookahead_ms">Predict looks ahead</label><input type="range" id="lookahead_ms" min="0" max="300" step="10" value="100"><output></output></div>
+    <div class="row"><label for="meas_sigma_cm">Detection noise assumed</label><input type="range" id="meas_sigma_cm" min="0.2" max="5" step="0.1" value="1"><output></output></div>
+    <div class="row"><label for="jerk_sigma">Filter flexibility</label><input type="range" id="jerk_sigma" min="0.5" max="50" step="0.5" value="5"><output></output></div>
+    <p class="hint">Delay and speed limit are the gimbal's hardware. Look-ahead is how far ahead "predict" aims: set it near the delay for best results.
+    Detection noise and flexibility are the Kalman filter's two knobs: low flexibility is smooth but slow to react, high is responsive but jittery.
+    <a href="#" id="reset">Reset to defaults</a></p>
+  </details>
+  <button id="throw">Generate a random throw</button>
+  <button id="rerun" class="alt" disabled>Re-run this throw with these settings</button></div>
 
 <div class="card"><b>Option 2: simulated radar</b>
   <p>A simulated 60 GHz FMCW radar (like a TI IWR6843) watches a random throw. Shows the range-Doppler map,
@@ -35,7 +52,26 @@
 
 <script>
 const $ = id => document.getElementById(id);
-function busy(on){ $("throw").disabled = $("radar").disabled = $("up").disabled = on; }
+let lastSeed = null;
+function busy(on){ $("throw").disabled = $("radar").disabled = $("up").disabled = on; $("rerun").disabled = on || lastSeed === null; }
+
+const SLIDERS = {delay_ms: v => v + " ms", slew_dps: v => v + " deg/s", lookahead_ms: v => v + " ms",
+                 meas_sigma_cm: v => v + " cm", jerk_sigma: v => v};
+const DEFAULTS = {};
+for (const id in SLIDERS){
+  const el = $(id); DEFAULTS[id] = el.value;
+  const upd = () => el.nextElementSibling.textContent = SLIDERS[id](el.value);
+  el.addEventListener("input", upd); upd();
+}
+$("reset").onclick = e => { e.preventDefault();
+  for (const id in DEFAULTS){ $(id).value = DEFAULTS[id]; $(id).dispatchEvent(new Event("input")); } };
+
+function throwBody(seed){
+  const n = id => parseFloat($(id).value);
+  return {method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({seed, delay_ms: n("delay_ms"), slew_dps: n("slew_dps"), lookahead_ms: n("lookahead_ms"),
+                                meas_sigma_m: n("meas_sigma_cm") / 100, jerk_sigma: n("jerk_sigma")})};
+}
 function show(msg, err){ $("status").textContent = msg; $("status").className = err ? "err" : ""; }
 
 async function start(url, opts){
@@ -59,11 +95,19 @@ async function poll(id){
   show("Done.");
   const f = n => `/files/${id}/${n}`;
   const esc = s => s.replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
-  $("result").innerHTML = `<video controls autoplay loop muted src="${f(j.video)}"></video>`
+  if (j.seed !== undefined) lastSeed = j.seed;
+  $("rerun").disabled = lastSeed === null;
+  const pct = x => Math.round(x * 100) + "%";
+  const stat = (name, st, note) => st ? `<div class="stat"><b>${pct(st.hit_rate)}</b>${name} hit rate<br><span class="hint">median error ${st.median_deg.toFixed(2)} deg. ${note}</span></div>` : "";
+  const stats = j.stats && Object.keys(j.stats).length
+    ? `<div class="stats">${stat("Chase", j.stats.chase, "Aims where the ball is now.")}${stat("Predict", j.stats.predict, "Aims where the filter says it will be.")}</div>
+       <p class="hint">Throw #${j.seed}. Same number = same throw.</p>` : "";
+  $("result").innerHTML = stats + `<video controls autoplay loop muted src="${f(j.video)}"></video>`
     + j.charts.map(c => `<img src="${f(c)}">`).join("") + `<pre>${esc(j.report)}</pre>`;
 }
 
-$("throw").onclick = () => start("/api/throw", {method: "POST"});
+$("throw").onclick = () => start("/api/throw", throwBody(null));
+$("rerun").onclick = () => start("/api/throw", throwBody(lastSeed));
 $("radar").onclick = () => start("/api/radar", {method: "POST"});
 $("up").onclick = () => {
   const file = $("file").files[0];

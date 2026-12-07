@@ -23,10 +23,11 @@ from pathlib import Path
 os.environ.setdefault("MPLBACKEND", "Agg")          # no windows on a server
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from .service import JobError, run_radar_throw, run_random_throw, run_uploaded_video
+from .service import JobError, Tuning, run_radar_throw, run_random_throw, run_uploaded_video
 
 DATA_DIR = Path(os.environ.get("JOBS_DIR", "/tmp/balltracker-jobs"))
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024
@@ -85,9 +86,21 @@ def _upload_job(out: Path, video: Path) -> dict:
         shutil.rmtree(video.parent, ignore_errors=True)   # keep only the results
 
 
+class ThrowRequest(BaseModel):
+    # Every field is optional; the ranges stop silly values (and slow jobs) at the door.
+    seed: int | None = Field(None, ge=0, le=999_999)
+    delay_ms: float | None = Field(None, ge=0, le=500)
+    slew_dps: float | None = Field(None, ge=20, le=720)
+    lookahead_ms: float | None = Field(None, ge=0, le=500)
+    meas_sigma_m: float | None = Field(None, ge=0.001, le=0.1)
+    jerk_sigma: float | None = Field(None, ge=0.1, le=100)
+
+
 @app.post("/api/throw")
-def throw() -> dict:
-    return _start(run_random_throw)
+def throw(req: ThrowRequest | None = None) -> dict:
+    req = req or ThrowRequest()
+    tuning = Tuning(req.delay_ms, req.slew_dps, req.lookahead_ms, req.meas_sigma_m, req.jerk_sigma)
+    return _start(run_random_throw, req.seed, tuning)
 
 
 @app.post("/api/radar")
