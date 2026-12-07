@@ -1,0 +1,8 @@
+# Server dependencies. Same as requirements.txt but with the headless OpenCV build
+# (no GUI libraries, so the Docker image needs no libGL) plus the web framework.
+opencv-python-headless>=4.8
+numpy>=1.24
+matplotlib>=3.7
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9

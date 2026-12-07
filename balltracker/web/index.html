@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ball tracker</title>
+<style>
+  body{font:16px/1.5 system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#1b1f24}
+  h1{margin-bottom:.2rem} .sub{color:#57606a;margin-top:0}
+  .card{border:1px solid #d0d7de;border-radius:8px;padding:1rem 1.2rem;margin:1rem 0}
+  button{font:inherit;padding:.5rem 1rem;border-radius:6px;border:1px solid #1f6feb;background:#1f6feb;color:#fff;cursor:pointer}
+  button:disabled{opacity:.5;cursor:wait}
+  #status{margin:1rem 0;font-weight:600} .err{color:#cf222e}
+  video,img{max-width:100%;border-radius:6px;margin:.5rem 0}
+  pre{background:#f6f8fa;padding:1rem;border-radius:6px;overflow:auto;font-size:13px}
+</style></head><body>
+<h1>Ball tracker</h1>
+<p class="sub">Detects a ball, filters its path with a Kalman filter, and compares a gimbal that
+<b>chases</b> the ball with one that <b>predicts</b> where it will be.</p>
+
+<div class="card"><b>Option 1: random throw</b>
+  <p>Simulates a ball thrown on a random arc, with noisy detections and dropped frames.</p>
+  <button id="throw">Generate a random throw</button></div>
+
+<div class="card"><b>Option 2: your own video</b>
+  <p>Up to 15 s, 30 MB, 1280 px wide. Works best with a brightly coloured ball (orange or red) on a plain background and a still camera.</p>
+  <input type="file" id="file" accept="video/*"> <button id="up">Upload and track</button></div>
+
+<div id="status"></div><div id="result"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+function busy(on){ $("throw").disabled = $("up").disabled = on; }
+function show(msg, err){ $("status").textContent = msg; $("status").className = err ? "err" : ""; }
+
+async function start(url, opts){
+  busy(true); $("result").innerHTML = ""; show("Starting...");
+  try {
+    const r = await fetch(url, opts);
+    const body = await r.json();
+    if (!r.ok) throw new Error(body.detail || "Request failed");
+    poll(body.id);
+  } catch(e){ show(e.message, true); busy(false); }
+}
+
+async function poll(id){
+  const j = await (await fetch("/api/jobs/" + id)).json();
+  if (j.status === "queued" || j.status === "running"){
+    show(j.status === "queued" ? "Waiting in the queue..." : "Tracking... this takes 15-60 seconds.");
+    return setTimeout(() => poll(id), 1500);
+  }
+  busy(false);
+  if (j.status === "error") return show(j.error, true);
+  show("Done.");
+  const f = n => `/files/${id}/${n}`;
+  const esc = s => s.replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+  $("result").innerHTML = `<video controls autoplay loop muted src="${f(j.video)}"></video>`
+    + j.charts.map(c => `<img src="${f(c)}">`).join("") + `<pre>${esc(j.report)}</pre>`;
+}
+
+$("throw").onclick = () => start("/api/throw", {method: "POST"});
+$("up").onclick = () => {
+  const file = $("file").files[0];
+  if (!file) return show("Choose a video first.", true);
+  const fd = new FormData(); fd.append("file", file);
+  start("/api/upload", {method: "POST", body: fd});
+};
+</script></body></html>
